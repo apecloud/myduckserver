@@ -641,8 +641,7 @@ def rewrite_mysql_for_duckdb(node):
                 "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
                 "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT",
             )
-            is_decimal = exp.Like(this=value_type.copy(), expression=exp.Literal.string("DECIMAL%%"))
-            is_string = value_type.isin("VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING")
+            is_decimal = exp.Like(this=value_type, expression=exp.Literal.string("DECIMAL%%"))
 
             # Include the zero suffix in the format string so FORMAT propagates NULL.
             integer_format = exp.Literal.string("{:,}")
@@ -656,21 +655,25 @@ def rewrite_mysql_for_duckdb(node):
                 )
             numeric_format = exp.Case(
                 ifs=[exp.If(this=is_integer, true=integer_format)],
-                default=fixed_format.copy(),
+                default=fixed_format,
             )
             numeric_formatted = exp.Anonymous(this="format", expressions=[numeric_format, value.copy()])
-            string_formatted = exp.Anonymous(
-                this="format",
-                expressions=[fixed_format, exp.TryCast(this=value.copy(), to=exp.DataType.build("DOUBLE"))],
-            )
-
-            # DuckDB's formatted DECIMAL can lose precision through floating point.
+            # DuckDB binds ROUND even in an unused CASE branch. Select a struct
+            # field by type so ROUND sees the original DECIMAL or an integer zero.
+            round_input = exp.Anonymous(this="struct_extract", expressions=[
+                exp.Struct(expressions=[
+                    exp.PropertyEQ(this=exp.to_identifier("num"), expression=value.copy()),
+                    exp.PropertyEQ(this=exp.to_identifier("zero"), expression=exp.Literal.number(0)),
+                ]),
+                exp.If(this=is_decimal.copy(), true=exp.Literal.string("num"), false=exp.Literal.string("zero")),
+            ])
             rounded = exp.Cast(
-                this=exp.Anonymous(this="round", expressions=[value.copy(), digits.copy()]),
+                this=exp.Anonymous(this="round", expressions=[round_input, digits.copy()]),
                 to=exp.DataType.build("TEXT"),
             )
+            rounded_text = exp.to_identifier("rounded_text")
             decimal_formatted = exp.Anonymous(
-                this="split_part", expressions=[rounded.copy(), exp.Literal.string("."), exp.Literal.number(1)],
+                this="split_part", expressions=[rounded_text.copy(), exp.Literal.string("."), exp.Literal.number(1)],
             )
             # A DECIMAL has at most 38 digits, hence at most 12 grouping separators.
             for _ in range(12):
@@ -683,19 +686,23 @@ def rewrite_mysql_for_duckdb(node):
                 )
             if scale > 0:
                 fraction = exp.Anonymous(
-                    this="split_part", expressions=[rounded, exp.Literal.string("."), exp.Literal.number(2)],
+                    this="split_part", expressions=[rounded_text.copy(), exp.Literal.string("."), exp.Literal.number(2)],
                 )
                 fraction = exp.Anonymous(this="rpad", expressions=[fraction, digits.copy(), exp.Literal.string("0")])
                 decimal_formatted = exp.DPipe(
                     this=exp.DPipe(this=decimal_formatted, expression=exp.Literal.string(".")),
                     expression=fraction,
                 )
+            # Both parts must come from the same row's rounded value, even for RAND().
+            decimal_formatted = exp.Anonymous(this="list_extract", expressions=[
+                exp.Transform(
+                    this=exp.Array(expressions=[rounded]),
+                    expression=exp.Lambda(this=decimal_formatted, expressions=[rounded_text]),
+                ),
+                exp.Literal.number(1),
+            ])
             formatted = exp.Case(
-                ifs=[
-                    exp.If(this=is_string, true=string_formatted),
-                    exp.If(this=is_decimal, true=decimal_formatted),
-                ],
-                default=numeric_formatted,
+                ifs=[exp.If(this=is_decimal, true=decimal_formatted)], default=numeric_formatted,
             )
         else:
             # DuckDB does not bind ROUND(DECIMAL, column). Keep the dynamic format.

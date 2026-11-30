@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/dolthub/go-mysql-server/enginetest"
@@ -61,4 +62,38 @@ func TestFormatPrecisionWithTableInputs(t *testing.T) {
 	} {
 		enginetest.TestQueryWithEngine(t, h, e, test)
 	}
+}
+
+func TestFormatPrecisionWithStringsAndRand(t *testing.T) {
+	h := NewDefaultDuckHarness()
+	h.Setup(setup.MydbData)
+	e, err := h.NewEngine(t)
+	require.NoError(t, err)
+	defer e.Close()
+
+	const samples = 128
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE format_samples (s VARCHAR(32))")
+	enginetest.RunQueryWithContext(t, e, h, nil,
+		"INSERT INTO format_samples VALUES ('1234.5678')"+strings.Repeat(", (NULL)", samples-1))
+	enginetest.TestQueryWithEngine(t, h, e, queries.QueryTest{
+		Query:    "SELECT FORMAT(s, 2) FROM format_samples WHERE s IS NULL LIMIT 1",
+		Expected: []sql.Row{{nil}},
+	})
+	// main's numeric format string rejects a non-NULL VARCHAR at execution.
+	enginetest.TestQueryWithEngine(t, h, e, queries.QueryTest{
+		Query:          "SELECT FORMAT(s, 2) FROM format_samples WHERE s IS NOT NULL",
+		ExpectedErrStr: `Invalid Input Error: Invalid type specifier "f" for formatting a value of type string`,
+	})
+	t.Run("volatile decimal", func(t *testing.T) {
+		const query = "SELECT FORMAT(IF(RAND() < 0.5, 1.11, 2.22), 2) FROM format_samples"
+		ctx := enginetest.NewContext(h).WithQuery(query)
+		_, iter, _, err := e.Query(ctx, query)
+		require.NoError(t, err)
+		rows, err := sql.RowIterToRows(ctx, iter)
+		require.NoError(t, err)
+		require.Len(t, rows, samples)
+		for _, row := range rows {
+			require.Contains(t, []string{"1.11", "2.22"}, row[0])
+		}
+	})
 }
