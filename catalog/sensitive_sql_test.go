@@ -5,6 +5,33 @@ import (
 	"testing"
 )
 
+func TestRedactExecutableCommentBackupRestore(t *testing.T) {
+	// Exercise the audit classifier with incomplete statements, as even a
+	// parse error must not expose the original text.
+	for _, tc := range []struct{ name, query string }{
+		{"backup", "SELECT 1 /*! BACKUP DATABASE audit_fixture */"},
+		{"versioned restore", "SELECT 1 /*!50000 RESTORE DATABASE audit_fixture */"},
+		{"six-digit version", "SELECT 1 /*!080400 BACKUP DATABASE audit_fixture TO ? */"},
+		{"multi-statement body", "/*! SELECT 1; BACKUP DATABASE audit_fixture */"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if RedactSensitiveSQL(tc.query) != RedactedSensitiveSQL {
+				t.Fatal("audit retained text from an executable storage command")
+			}
+		})
+	}
+	for _, safe := range []string{
+		"SELECT 1 /* BACKUP DATABASE audit_fixture */",
+		"SELECT '/*! RESTORE DATABASE audit_fixture */'",
+		"CREATE DATABASE /*!32312 IF NOT EXISTS */ audit_fixture",
+		"SELECT 1 /*! UNION SELECT backup FROM audit_fixture */",
+	} {
+		if RedactSensitiveSQL(safe) != safe {
+			t.Error("safe SQL was redacted")
+		}
+	}
+}
+
 func TestSensitiveSQLBoundary(t *testing.T) {
 	tests := []struct {
 		name      string
