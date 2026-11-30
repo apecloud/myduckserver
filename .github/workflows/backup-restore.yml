@@ -60,10 +60,12 @@ jobs:
             -p 9091:9090 \
             -e "MINIO_ROOT_USER=minioadmin" \
             -e "MINIO_ROOT_PASSWORD=minioadmin" \
-            -v /Users/neo/minio/data:/data \
+            --tmpfs /data:uid=1001,gid=1001 \
             --name minio \
             --detach=true \
-            quay.io/minio/minio server /data --console-address ":9090"
+            --entrypoint /opt/bitnami/minio/bin/minio \
+            bitnamilegacy/minio:2025.7.23-debian-12-r0@sha256:8935e75fa5d11295c17171e4aa49efe390a1193cd7f12e4d21b92af9ffef09d7 \
+            server /data --console-address ":9090"
           
           # Wait for MinIO to be ready
           for i in {1..30}; do

@@ -3,6 +3,8 @@ name: MySQL HTAP ProxySQL Test
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
 
 jobs:
   htap-test:
@@ -15,7 +17,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mysql-client
-          curl -LJO https://github.com/duckdb/duckdb/releases/latest/download/duckdb_cli-linux-amd64.zip
+          curl -fLJO https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip
           unzip duckdb_cli-linux-amd64.zip
           chmod +x duckdb
           sudo mv duckdb /usr/local/bin
@@ -53,6 +55,13 @@ jobs:
             echo 'HTAP setup verification failed.'
             exit 1
           fi
+
+      - name: Show cluster logs on failure
+        if: failure()
+        run: |
+          cd devtools/htap-setup-mysql/proxysql
+          docker compose ps -a
+          docker compose logs --no-color
 
       - name: Cleanup
         if: always()

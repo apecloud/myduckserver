@@ -12,6 +12,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      GTID_ENABLED: ${{ matrix.GTID_ENABLED }}
     strategy:
       matrix:
         GTID_ENABLED: [true, false]
