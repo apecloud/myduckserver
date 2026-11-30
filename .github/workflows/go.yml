@@ -27,7 +27,8 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v5
       with:
-        python-version: '3.10'
+        # Use a Linux wheel for SQLGlot 30.17.0's C extra, as in Docker.
+        python-version: '3.11'
 
     - name: Install dependencies
       run: |

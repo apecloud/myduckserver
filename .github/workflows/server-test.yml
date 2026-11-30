@@ -75,7 +75,7 @@ jobs:
       - name: Test PostgreSQL protocol
         run: |
           # Test connection and query data
-          psql -h 127.0.0.1 -p 15432 -U postgres -c "
+          psql -h 127.0.0.1 -p 15432 -U postgres -v ON_ERROR_STOP=1 -c "
             SELECT * FROM test.items ORDER BY id;" | tee pg_results.txt
 
           # Verify results
@@ -89,8 +89,8 @@ jobs:
       - name: Test DuckDB SQL features
         run: |
           # Test some DuckDB-specific features through PostgreSQL protocol
-          psql -h 127.0.0.1 -p 15432 -U postgres -c "CREATE TABLE numbers AS SELECT * FROM range(1, 5) t(n);"
-          psql -h 127.0.0.1 -p 15432 -U postgres -c "
+          psql -h 127.0.0.1 -p 15432 -U postgres -v ON_ERROR_STOP=1 -c "CREATE TABLE numbers AS SELECT * FROM range(1, 5) t(n);"
+          psql -h 127.0.0.1 -p 15432 -U postgres -v ON_ERROR_STOP=1 -c "
             SELECT list_aggregate(list(n), 'sum') as list_sum FROM numbers;" | tee duckdb_results.txt
 
           # Verify results (sum should be 10)
@@ -101,21 +101,16 @@ jobs:
             exit 1
           fi
       
-      - name: Check the loaded extensions, created secrets and global variables
+      - name: Check service-managed SQL and the default global variable
         run: |
-          # Check AWS extension status
-          if ! psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT extension_name, installed, description FROM duckdb_extensions() where extension_name = 'aws'" | grep -q "aws.*f"; then
-            echo "AWS extension check failed, extension is installed"
-            psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT extension_name, installed, description FROM duckdb_extensions() where extension_name = 'aws'"
-            exit 1
-          fi
-
-          # Check secrets
-          if [ $(psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT name, type, provider, persistent, storage FROM duckdb_secrets()" | grep -c ".") -gt 3 ]; then
-            echo "Secrets check failed - unexpected secrets found"
-            psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT name, type, provider, persistent, storage FROM duckdb_secrets()"
-            exit 1
-          fi
+          # These operations are deliberately rejected at the protocol boundary.
+          for sql in "INSTALL aws;" "CREATE SECRET ci_secret (TYPE S3);" "SELECT name FROM duckdb_secrets();"; do
+            if output=$(psql -h127.0.0.1 -p15432 -U postgres -v ON_ERROR_STOP=1 -c "$sql" 2>&1); then
+              echo "Service-managed SQL unexpectedly succeeded"
+              exit 1
+            fi
+            echo "$output" | grep -q "statement uses a service-managed SQL feature"
+          done
 
           # Check if binlog_expire_logs_seconds equals '12345'
           if mysql -h127.0.0.1 -P13306 -uroot -e "SHOW VARIABLES LIKE 'binlog_expire_logs_seconds'" | grep -q "12345"; then
@@ -124,7 +119,7 @@ jobs:
             exit 1
           fi
 
-          echo "Extension, secrets and global variable check successful"
+          echo "Service-managed SQL and global variable check successful"
       
       - name: Stop MyDuck Server
         run: |
@@ -134,13 +129,7 @@ jobs:
         run: |
           # This will be executed on PostgreSQL protocol.
           cat <<EOF > init_duckdb.sql
-          INSTALL aws;
-          CREATE SECRET my_secret (
-              TYPE S3,
-              KEY_ID 'my_secret_key',
-              SECRET 'my_secret_value',
-              REGION 'my_region'
-          );
+          CREATE TABLE initialization_check AS SELECT 42 AS answer;
           EOF
 
           # This will be executed on MySQL protocol.
@@ -160,7 +149,7 @@ jobs:
           ready=false
           for attempt in {1..60}; do
             if mysql --connect-timeout=2 -h127.0.0.1 -P13306 -uroot -Nse "SELECT @@global.binlog_expire_logs_seconds" 2>/dev/null | grep -qx 12345 && \
-               PGCONNECT_TIMEOUT=2 psql -h127.0.0.1 -p15432 -U postgres -v ON_ERROR_STOP=1 -Atc "SELECT count(*) FROM duckdb_secrets() WHERE name = 'my_secret'" 2>/dev/null | grep -qx 1; then
+               PGCONNECT_TIMEOUT=2 psql -h127.0.0.1 -p15432 -U postgres -v ON_ERROR_STOP=1 -Atc "SELECT answer FROM initialization_check" 2>/dev/null | grep -qx 42; then
               ready=true
               break
             fi
@@ -171,21 +160,10 @@ jobs:
           done
           test "$ready" = true
       
-      - name: Check the loaded extensions, created secrets and global variables after initialization
+      - name: Check initialized data and global variable
         run: |
-          # Check AWS extension status
-          if ! psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT extension_name, installed, description FROM duckdb_extensions() where extension_name = 'aws'" | grep -q "aws.*t"; then
-            echo "AWS extension check failed, extension is not installed"
-            psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT extension_name, installed, description FROM duckdb_extensions() where extension_name = 'aws'"
-            exit 1
-          fi
-
-          # Check secrets
-          if [ $(psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT name, type, provider, persistent, storage FROM duckdb_secrets()" | grep -c ".") -ne 4 ]; then
-            echo "Secrets check failed - expected 4 secrets"
-            psql -h 127.0.0.1 -p 15432 -U postgres -c "SELECT name, type, provider, persistent, storage FROM duckdb_secrets()"
-            exit 1
-          fi
+          # Verify that PostgreSQL initialization SQL ran to completion.
+          psql -h127.0.0.1 -p15432 -U postgres -v ON_ERROR_STOP=1 -Atc "SELECT answer FROM initialization_check" | grep -qx 42
 
           # Check if binlog_expire_logs_seconds equals '12345'
           if ! mysql -h127.0.0.1 -P13306 -uroot -e "SHOW VARIABLES LIKE 'binlog_expire_logs_seconds'" | grep -q "12345"; then
@@ -194,7 +172,7 @@ jobs:
             exit 1
           fi
 
-          echo "Extension, secrets and global variable check successful"
+          echo "Initialization and global variable check successful"
 
       - name: Show server logs on failure
         if: failure()
