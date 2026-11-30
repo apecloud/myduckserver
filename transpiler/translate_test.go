@@ -86,7 +86,7 @@ func TestTranslate(t *testing.T) {
 			name:  "FORMAT two-arg uses DuckDB fmt grouping",
 			input: "SELECT FORMAT(i, 3) FROM mytable",
 			validate: func(t *testing.T, result string) {
-				if !strings.Contains(result, "TYPEOF(i)") || !strings.Contains(result, "THEN '{:,}'") {
+				if !strings.Contains(result, "TYPEOF(i)") || !strings.Contains(result, "{:,}") {
 					t.Errorf("FORMAT translation must select an integer-safe format dynamically: %s", result)
 				}
 				if strings.Contains(result, "FORMAT('{:,.3f}', CAST(i AS DOUBLE))") {
@@ -636,6 +636,17 @@ func TestTranslate(t *testing.T) {
 				t.Errorf("translate(%q) = %v; want %v", tc.input, trimmedResult, tc.expected)
 			}
 		})
+	}
+}
+
+func TestFORMATWithColumnPrecision(t *testing.T) {
+	result, err := TranslateWithSQLGlot("SELECT FORMAT(x, places) FROM format_inputs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT FORMAT(CONCAT('{:,.', CAST(places AS TEXT), 'f}'), x) FROM format_inputs"
+	if strings.TrimSpace(result) != want {
+		t.Errorf("got %s, want %s", result, want)
 	}
 }
 

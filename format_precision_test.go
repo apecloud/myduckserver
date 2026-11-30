@@ -30,3 +30,35 @@ func TestFormatPreservesNumericPrecision(t *testing.T) {
 		enginetest.TestQueryWithEngine(t, h, e, test)
 	}
 }
+
+func TestFormatPrecisionWithTableInputs(t *testing.T) {
+	h := NewDefaultDuckHarness()
+	h.Setup(setup.MydbData)
+	e, err := h.NewEngine(t)
+	require.NoError(t, err)
+	defer e.Close()
+
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE format_inputs (x DECIMAL(12,4), places INT, i INT)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO format_inputs VALUES (1234.5678, 4, NULL), (1234.5678, 2, 1234)")
+
+	for _, test := range []queries.QueryTest{
+		{
+			Query:    "SELECT FORMAT(x, 4) FROM format_inputs LIMIT 1",
+			Expected: []sql.Row{{"1,234.5678"}},
+		},
+		{
+			Query:    "SELECT FORMAT(x, places) FROM format_inputs ORDER BY places DESC",
+			Expected: []sql.Row{{"1,234.5678"}, {"1,234.57"}},
+		},
+		{
+			Query:    "SELECT FORMAT(x, 1+1) FROM format_inputs LIMIT 1",
+			Expected: []sql.Row{{"1,234.57"}},
+		},
+		{
+			Query:    "SELECT FORMAT(i, 2) FROM format_inputs WHERE i IS NULL",
+			Expected: []sql.Row{{nil}},
+		},
+	} {
+		enginetest.TestQueryWithEngine(t, h, e, test)
+	}
+}
