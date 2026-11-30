@@ -1260,7 +1260,7 @@ func startMySqlServer(dir string) (int, string, error) {
 		"-e", "MYSQL_ROOT_PASSWORD=password", // Set the root password
 		"-v", fmt.Sprintf("%s:/var/lib/mysql", dir), // Mount a volume for data persistence
 		"--name", mySqlContainer, // Give the container a name
-		"mysql:latest", // Use the latest MySQL image
+		"mysql:26.7.0", // Exercises USE_SQL_FOREIGN_KEY_F (0x10), including replica restart.
 		"mysqld",
 	}
 	if gtidEnabled {
