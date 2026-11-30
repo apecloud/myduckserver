@@ -2226,8 +2226,11 @@ func TestAddColumn(t *testing.T) {
 					Expected: []sql.Row{{types.NewOkResult(1)}},
 				},
 				{
-					Query:    "update mytable set s2 = 'updated s2' where i2 = 42;",
-					Expected: []sql.Row{{types.OkResult{RowsAffected: 3}}},
+					Query: "update mytable set s2 = 'updated s2' where i2 = 42;",
+					Expected: []sql.Row{{types.OkResult{
+						RowsAffected: 3,
+						Info:         plan.UpdateInfo{Matched: 3, Updated: 3},
+					}}},
 				},
 				{
 					Query: "SELECT * FROM mytable ORDER BY i;",
