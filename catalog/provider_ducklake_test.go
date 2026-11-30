@@ -27,6 +27,13 @@ type poolBindingTestSession struct {
 	id   uint32
 }
 
+// NewDuckLakeTestProvider supplies the real pool without platform-specific
+// extensions to external tests of consumers of the catalog.
+func NewDuckLakeTestProvider(t *testing.T) *DatabaseProvider {
+	provider, _ := newDuckLakeOperationPoolProvider(t)
+	return provider
+}
+
 var _ adapter.ConnectionHolder = (*poolBindingTestSession)(nil)
 var _ adapter.TransactionBindingHolder = (*poolBindingTestSession)(nil)
 
