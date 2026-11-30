@@ -13,6 +13,8 @@ import (
 
 func TestLegacyObjectStorageAuditRedactsQueryAndCompletionError(t *testing.T) {
 	queries := []string{
+		"SELECT 1 /*!50000 BACKUP DATABASE app TO ? */",
+		"SELECT 1 /*! RESTORE DATABASE app FROM ? */",
 		"BACKUP DATABASE app TO 's3://bucket/app/' ENDPOINT='https://s3.example.test:9443' ACCESS_KEY_ID='access-key-71' SECRET_ACCESS_KEY='secret-71'",
 		"RESTORE DATABASE app FROM 's3://bucket/app/' ENDPOINT='https://s3.example.test:9443' ACCESS_KEY_ID='access-key-71' SECRET_ACCESS_KEY='secret-71'",
 		"BACKUP DATABASE app TO 's3://bucket/app/' ENDPOINT='https://s3.example.test:9443' ACCESS_KEY_ID='access-key-71' SECRET_ACCESS_KEY='secret-71'; SELECT 1",

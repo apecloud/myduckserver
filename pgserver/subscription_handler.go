@@ -9,6 +9,7 @@ import (
 
 	"github.com/apecloud/myduckserver/adapter"
 	"github.com/apecloud/myduckserver/catalog"
+	"github.com/apecloud/myduckserver/configuration"
 	"github.com/apecloud/myduckserver/pgserver/logrepl"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/jackc/pglogrepl"
@@ -163,6 +164,9 @@ func (config *SubscriptionConfig) ToDNS() string {
 }
 
 func (h *ConnectionHandler) executeSubscriptionSQL(subscriptionConfig *SubscriptionConfig) error {
+	if (subscriptionConfig.Action == Create || subscriptionConfig.Action == AlterEnable) && h.server.Provider.DuckLakeEnabled() {
+		return configuration.ErrDuckLakeReplication
+	}
 	switch subscriptionConfig.Action {
 	case Create:
 		return h.executeCreate(subscriptionConfig)

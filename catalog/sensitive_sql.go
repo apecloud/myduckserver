@@ -29,7 +29,7 @@ func RejectSensitiveSQL(query string) error {
 // quoted identifiers, dollar-quoted strings, and multi-statements must all be
 // handled consistently at the protocol boundary.
 func IsSensitiveSQL(query string) bool {
-	for _, statement := range splitSQLStatements(query) {
+	for _, statement := range splitSQLStatements(query, nil) {
 		if sensitiveStatement(statement) {
 			return true
 		}
@@ -57,7 +57,7 @@ type sqlToken struct {
 	string bool
 }
 
-func splitSQLStatements(query string) [][]sqlToken {
+func splitSQLStatements(query string, redactExecutable *bool) [][]sqlToken {
 	var statements [][]sqlToken
 	current := make([]sqlToken, 0, 16)
 	flush := func() {
@@ -98,8 +98,11 @@ func splitSQLStatements(query string) [][]sqlToken {
 				end += i + 3
 				body := query[i+3 : end]
 				body = stripMySQLExecutableVersion(body)
-				embeddedStatements := splitSQLStatements(body)
+				embeddedStatements := splitSQLStatements(body, redactExecutable)
 				for n, embedded := range embeddedStatements {
+					if redactExecutable != nil && executableStorageCommand(embedded) {
+						*redactExecutable = true
+					}
 					if sensitiveStatement(embedded) {
 						// Keep a marker when the embedded statement itself is
 						// service-managed. The surrounding statement may begin with
@@ -569,7 +572,13 @@ func sensitiveAlterOrDropStatement(tokens []sqlToken, words []string) bool {
 }
 
 func isLegacyObjectStorageSQL(query string) bool {
-	statements := splitSQLStatements(query)
+	// Record storage verbs before the lexer folds the executable comment
+	// into its surrounding statement. This signal is used only for audit.
+	var redactExecutable bool
+	statements := splitSQLStatements(query, &redactExecutable)
+	if redactExecutable {
+		return true
+	}
 	for _, tokens := range statements {
 		if len(tokens) == 0 {
 			continue
@@ -579,6 +588,16 @@ func isLegacyObjectStorageSQL(query string) bool {
 			words = append(words, tokenLower(token))
 		}
 		if isLegacyObjectStorageStatement(words[0], tokens, words) {
+			return true
+		}
+	}
+	return false
+}
+
+func executableStorageCommand(tokens []sqlToken) bool {
+	for i, token := range tokens {
+		if keywordToken(token, "backup", "restore") &&
+			(i == 0 || i+1 < len(tokens) && keywordToken(tokens[i+1], "database")) {
 			return true
 		}
 	}

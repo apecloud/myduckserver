@@ -1,12 +1,16 @@
 package configuration
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
 	"strings"
 )
+
+// ErrDuckLakeReplication reports an incompatible pair of service modes.
+var ErrDuckLakeReplication = errors.New("replication cannot run with DuckLake enabled because DuckDB secrets are shared across connections")
 
 // DefaultDuckLakeExtensionDir is the directory populated by the Linux image
 // with the extensions built for the DuckDB ABI used by MyDuck.
@@ -308,6 +312,9 @@ func LoadDuckLakeConfig() (DuckLakeConfig, error) {
 	}
 	if !enabled {
 		return c, nil
+	}
+	if os.Getenv("SETUP_MODE") == "REPLICA" {
+		return DuckLakeConfig{}, ErrDuckLakeReplication
 	}
 
 	c.S3.Endpoint = os.Getenv(duckLakeEndpointEnv)

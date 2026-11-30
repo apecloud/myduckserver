@@ -33,7 +33,7 @@ import (
 
 // registerReplicaController registers the replica controller into the engine
 // to handle the replication commands, such as START REPLICA, STOP REPLICA, etc.
-func RegisterReplicaController(provider *catalog.DatabaseProvider, engine *sqle.Engine, builder *backend.DuckBuilder) {
+func RegisterReplicaController(provider *catalog.DatabaseProvider, engine *sqle.Engine, builder *backend.DuckBuilder) error {
 	replica := binlogreplication.MyBinlogReplicaController
 	replica.SetEngine(engine)
 
@@ -58,10 +58,13 @@ func RegisterReplicaController(provider *catalog.DatabaseProvider, engine *sqle.
 
 	engine.Analyzer.Catalog.BinlogReplicaController = binlogreplication.MyBinlogReplicaController
 
-	// If we're unable to restart replication, log an error, but don't prevent the server from starting up
 	if err := binlogreplication.MyBinlogReplicaController.AutoStart(ctx); err != nil {
+		if provider.DuckLakeEnabled() {
+			return err
+		}
 		logrus.Errorf("unable to restart replication: %s", err.Error())
 	}
+	return nil
 }
 
 type tableWriterProvider struct {
