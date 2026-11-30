@@ -296,11 +296,21 @@ func EnvironmentSecretResolver(name string) (string, error) {
 	return value, nil
 }
 
+// DuckLakeEnabledForSetup checks the feature switch and replica mode before
+// startup can touch a restore target. It does not resolve S3 credentials.
+func DuckLakeEnabledForSetup() (bool, error) {
+	enabled, err := envBool(duckLakeEnabledEnv, false)
+	if enabled && os.Getenv("SETUP_MODE") == "REPLICA" {
+		return false, ErrDuckLakeReplication
+	}
+	return enabled, err
+}
+
 // LoadDuckLakeConfig reads non-secret service settings and optional secret
 // values from the documented MYDUCK_DUCKLAKE_* environment variables. The
 // absent/false switch returns a disabled config and performs no validation.
 func LoadDuckLakeConfig() (DuckLakeConfig, error) {
-	enabled, err := envBool(duckLakeEnabledEnv, false)
+	enabled, err := DuckLakeEnabledForSetup()
 	if err != nil {
 		return DuckLakeConfig{}, err
 	}
@@ -312,9 +322,6 @@ func LoadDuckLakeConfig() (DuckLakeConfig, error) {
 	}
 	if !enabled {
 		return c, nil
-	}
-	if os.Getenv("SETUP_MODE") == "REPLICA" {
-		return DuckLakeConfig{}, ErrDuckLakeReplication
 	}
 
 	c.S3.Endpoint = os.Getenv(duckLakeEndpointEnv)

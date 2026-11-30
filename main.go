@@ -207,6 +207,9 @@ func main() {
 
 	logrus.SetLevel(logrus.Level(logLevel))
 
+	if _, err := configuration.DuckLakeEnabledForSetup(); err != nil {
+		logrus.Fatalln("Failed to load DuckLake service configuration:", err)
+	}
 	ensureSQLTranslate()
 
 	executeRestoreIfNeeded()

@@ -28,12 +28,17 @@ var lsnValueColumns = []string{"subskiplsn"}
 
 var subscriptionMap = sync.Map{}
 
+var enabledSubscriptionQuery = "SELECT EXISTS (SELECT 1 FROM " + catalog.InternalTables.PgSubscription.QualifiedName() + " WHERE subenabled)"
+
 // CheckDuckLakeSubscriptions checks persisted state without loading connection
 // strings, contacting upstreams, or starting workers.
 func CheckDuckLakeSubscriptions(ctx context.Context, db *stdsql.DB) error {
+	return checkDuckLakeSubscriptionRow(db.QueryRowContext(ctx, enabledSubscriptionQuery))
+}
+
+func checkDuckLakeSubscriptionRow(row interface{ Scan(...any) error }) error {
 	var enabled bool
-	query := "SELECT EXISTS (SELECT 1 FROM " + catalog.InternalTables.PgSubscription.QualifiedName() + " WHERE subenabled)"
-	if err := db.QueryRowContext(ctx, query).Scan(&enabled); err != nil {
+	if err := row.Scan(&enabled); err != nil {
 		return err
 	}
 	if enabled {
@@ -46,7 +51,7 @@ func UpdateSubscriptions(ctx *sql.Context) error {
 	if s, ok := ctx.Session.(interface {
 		Provider() *catalog.DatabaseProvider
 	}); ok && s.Provider().DuckLakeEnabled() {
-		return CheckDuckLakeSubscriptions(ctx, s.Provider().Storage())
+		return checkDuckLakeSubscriptionRow(adapter.QueryRowCatalog(ctx, enabledSubscriptionQuery))
 	}
 	rows, err := adapter.QueryCatalog(ctx, catalog.InternalTables.PgSubscription.SelectAllStmt())
 	if err != nil {
