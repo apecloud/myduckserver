@@ -397,6 +397,10 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 				value = stmt.Values[0]
 				_, isDefault = value.(tree.DefaultVal)
 				if key == "search_path" && !isDefault {
+					// A single string supplies the entire setting, including its quoting.
+					if literal, ok := value.(*tree.StrVal); ok && len(stmt.Values) == 1 {
+						return h.setPgSessionVar(key, literal.RawString(), false, "SET")
+					}
 					// Preserve every schema and quoted identifier in the PG setting.
 					var names []string
 					for _, expr := range stmt.Values {

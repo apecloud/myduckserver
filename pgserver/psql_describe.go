@@ -1,7 +1,6 @@
 package pgserver
 
 import (
-	"encoding/csv"
 	"regexp"
 	"strings"
 
@@ -21,22 +20,21 @@ func (h *ConnectionHandler) psqlVisibility(oid string) (predicate string, explic
 		return "__sys__.pg_table_is_visible(" + oid + ")", false, nil
 	}
 
+	names, err := h.grafanaSearchPath()
+	if err != nil {
+		return "", false, err
+	}
 	var paths []string
 	hasCatalog := false
-	if path := setting.(string); strings.TrimSpace(path) != "" {
-		reader := csv.NewReader(strings.NewReader(path))
-		reader.TrimLeadingSpace = true
-		names, err := reader.Read()
-		if err != nil {
-			return "", false, err
+	for _, name := range names {
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
 		}
-		for _, name := range names {
-			if name == "$user" {
-				name = h.mysqlConn.User
-			}
-			hasCatalog = hasCatalog || name == "pg_catalog"
-			paths = append(paths, "'"+sqlStringLiteral(name)+"'")
+		if name == "$user" {
+			name = h.mysqlConn.User
 		}
+		hasCatalog = hasCatalog || name == "pg_catalog"
+		paths = append(paths, "'"+sqlStringLiteral(name)+"'")
 	}
 	if !hasCatalog {
 		paths = append([]string{"'pg_catalog'"}, paths...)
