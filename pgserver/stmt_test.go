@@ -1,6 +1,7 @@
 package pgserver
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -44,7 +45,7 @@ func TestGuessStatementTag(t *testing.T) {
 
 func TestConvertToDuckDBMacroUsesWritableSchema(t *testing.T) {
 	query := `SELECT (information_schema._pg_expandarray(i.indkey)).n`
-	require.Equal(t, `SELECT ((FROM __sys__._pg_expandarray(i.indkey))).n`, ConvertToDuckDBMacro(query))
+	require.Equal(t, `SELECT (unnest(ARRAY(FROM __sys__._pg_expandarray(i.indkey)))).n`, ConvertToDuckDBMacro(query))
 }
 
 func TestRemoveLeadingComments(t *testing.T) {
@@ -194,4 +195,68 @@ func TestConvertToSysRewritesQuotedPgCatalog(t *testing.T) {
 
 	got = ConvertToSys(`FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON c.relnamespace = n.oid`)
 	require.Equal(t, `FROM __sys__.pg_class AS c JOIN __sys__.pg_namespace AS n ON c.relnamespace = n.oid`, got)
+}
+
+func TestPGCatalogReflectionRewrites(t *testing.T) {
+	cases := []struct{ query, want string }{
+		{`SELECT "pg_catalog"."pg_class"."oid" FROM pg_catalog.pg_namespace n, pg_catalog.pg_class c`,
+			`SELECT __sys__.pg_class."oid" FROM __sys__.pg_namespace n, __sys__.pg_class c`},
+		{`FROM app.t t, pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace`,
+			`FROM app.t t, __sys__.pg_class c JOIN __sys__.pg_namespace n ON n.oid=c.relnamespace`},
+		{`SELECT CAST(CAST('pg_class' AS REGCLASS) AS TEXT), CAST((x + f(y)) AS REGTYPE)`,
+			`SELECT CAST(CAST('pg_class' AS VARCHAR) AS TEXT), CAST((x + f(y)) AS VARCHAR)`},
+		{`SELECT pg_catalog.replace('pg_temp_a','pg_temp_','pg_toast_temp_')`,
+			`SELECT replace('pg_temp_a','pg_temp_','pg_toast_temp_')`},
+		{`SELECT 'pg_catalog.pg_class.oid', $$FROM pg_class$$ FROM pg_class`,
+			`SELECT 'pg_catalog.pg_class.oid', $$FROM pg_class$$ FROM __sys__.pg_class`},
+		{`SELECT 'slash\', $$-- pg_catalog.pg_class.oid$$ FROM/* between tokens */pg_class`,
+			`SELECT 'slash\', $$-- pg_catalog.pg_class.oid$$ FROM __sys__.pg_class`},
+	}
+	for _, tc := range cases {
+		require.Equal(t, tc.want, ConvertToSys(tc.query), tc.query)
+	}
+	for _, op := range []string{"=", "<>", "<", "<=", ">", ">="} {
+		require.Equal(t, "n.oid "+op+" $1", ConvertToSys("n.oid OPERATOR(pg_catalog."+op+") $1"))
+	}
+	for op, want := range map[string]string{
+		"~~": "n.name LIKE $1", "!~~": "n.name NOT LIKE $1", "~~*": "n.name ILIKE $1", "!~~*": "n.name NOT ILIKE $1",
+		"~": "regexp_matches(n.name, $1)", "!~": "NOT regexp_matches(n.name, $1)",
+		"~*": "regexp_matches(n.name, $1, 'i')", "!~*": "NOT regexp_matches(n.name, $1, 'i')",
+	} {
+		require.Equal(t, want, ConvertToSys("n.name OPERATOR(pg_catalog."+op+") $1"), op)
+	}
+}
+
+func TestPGCatalogOrdinaryQueries(t *testing.T) {
+	for _, query := range []string{
+		`SELECT 'FROM pg_catalog.pg_class', 'x'' OPERATOR(pg_catalog.~) y', $tag$CAST(a AS regclass)$tag$`,
+		`SELECT "from pg_class", "pg_catalog.pg_namespace.oid", 'proargtypes' FROM public.pg_class`,
+		`SELECT pg_class, pg_catalog.pg_class FROM app.t AS pg_catalog`,
+		`SELECT (SELECT id AS regclass) FROM pg_class.user_table`,
+		`SELECT my_pg_catalog.pg_class.oid, user_schema.json_build_object(1,2) FROM public.t`,
+		`SELECT 'pg_catalog' AS v /* FROM pg_catalog.pg_class */`,
+	} {
+		require.Equal(t, query, ConvertToSys(query))
+	}
+
+	t.Run("distinct_from", func(t *testing.T) {
+		db, err := sql.Open("duckdb", "")
+		require.NoError(t, err)
+		defer db.Close()
+		for _, tc := range []struct {
+			query string
+			want  bool
+		}{
+			{`SELECT 1 IS DISTINCT FROM 2, pg_class FROM (VALUES (7)) t(pg_class)`, true},
+			{`SELECT 1 IS NOT DISTINCT FROM pg_class, pg_class FROM (VALUES (7)) t(pg_class)`, false},
+		} {
+			converted := ConvertToSys(tc.query)
+			require.Equal(t, tc.query, converted)
+			var comparison bool
+			var column int
+			require.NoError(t, db.QueryRow(converted).Scan(&comparison, &column))
+			require.Equal(t, tc.want, comparison)
+			require.Equal(t, 7, column)
+		}
+	})
 }

@@ -138,19 +138,90 @@ var InternalMacros = []InternalMacro{
 		},
 	},
 	{
+		Schema: "pg_catalog",
+		Name:   "format_type",
+		// pg_attribute and the seeded pg_type use PostgreSQL, not DuckDB, type OIDs.
+		Definitions: []MacroDefinition{{Params: []string{"type_oid", "typmod"}, DDL: `CASE type_oid
+    WHEN 16 THEN 'boolean' WHEN 17 THEN 'bytea' WHEN 20 THEN 'bigint' WHEN 21 THEN 'smallint'
+    WHEN 23 THEN 'integer' WHEN 25 THEN 'text' WHEN 700 THEN 'real' WHEN 701 THEN 'double precision'
+    WHEN 1042 THEN 'character' || CASE WHEN typmod >= 4 THEN '(' || (typmod-4) || ')' ELSE '' END
+    WHEN 1043 THEN 'character varying' || CASE WHEN typmod >= 4 THEN '(' || (typmod-4) || ')' ELSE '' END
+    WHEN 1082 THEN 'date' WHEN 1114 THEN 'timestamp without time zone'
+    WHEN 1184 THEN 'timestamp with time zone' WHEN 114 THEN 'json'
+    WHEN 1700 THEN CASE WHEN typmod < 4 THEN 'numeric'
+        ELSE 'numeric(' || ((typmod-4) >> 16) || ',' || ((typmod-4) & 65535) || ')' END
+    ELSE (SELECT typname FROM (SELECT oid AS type_id, typname FROM __sys__.pg_type) t WHERE t.type_id = type_oid) END`}},
+	},
+	{
+		Schema: "pg_catalog",
+		Name:   "pg_table_is_visible",
+		// Without an explicit schema SQLAlchemy asks which relation of each
+		// name would be resolved on the current connection's search path.
+		Definitions: []MacroDefinition{{Params: []string{"relation_oid"}, DDL: `(SELECT visible FROM (
+    SELECT c.oid AS visibility_oid, list_contains(current_schemas(true), n.nspname) AND
+        row_number() OVER (PARTITION BY c.relname ORDER BY list_position(current_schemas(true), n.nspname) NULLS LAST) = 1 AS visible
+    FROM __sys__.pg_class c JOIN __sys__.pg_namespace n ON c.relnamespace = n.oid
+) visibility WHERE visibility_oid = relation_oid)`}},
+	},
+	{
+		Schema: "pg_catalog",
+		Name:   "pg_get_serial_sequence",
+		// A nextval default in DuckDB does not imply PG sequence ownership.
+		Definitions: []MacroDefinition{{Params: []string{"relation_name", "column_name"}, DDL: "NULL::VARCHAR"}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "quote_ident",
+		// PostgreSQL 16 quote_identifier quotes every keyword except UNRESERVED_KEYWORD
+		// (src/include/parser/kwlist.h). DuckDB uses different keyword categories.
+		Definitions: []MacroDefinition{{Params: []string{"ident"}, DDL: `CASE
+    WHEN regexp_full_match(ident, '[a-z_][a-z0-9_]*') AND ident NOT IN (
+        'all','analyse','analyze','and','any','array','as','asc','asymmetric','authorization','between','bigint',
+        'binary','bit','boolean','both','case','cast','char','character','check','coalesce','collate','collation',
+        'column','concurrently','constraint','create','cross','current_catalog','current_date','current_role',
+        'current_schema','current_time','current_timestamp','current_user','dec','decimal','default','deferrable',
+        'desc','distinct','do','else','end','except','exists','extract','false','fetch','float','for','foreign',
+        'freeze','from','full','grant','greatest','group','grouping','having','ilike','in','initially','inner',
+        'inout','int','integer','intersect','interval','into','is','isnull','join','json_array','json_arrayagg',
+        'json_object','json_objectagg','lateral','leading','least','left','like','limit','localtime','localtimestamp',
+        'national','natural','nchar','none','normalize','not','notnull','null','nullif','numeric','offset','on',
+        'only','or','order','out','outer','overlaps','overlay','placing','position','precision','primary','real',
+        'references','returning','right','row','select','session_user','setof','similar','smallint','some',
+        'substring','symmetric','system_user','table','tablesample','then','time','timestamp','to','trailing',
+        'treat','trim','true','union','unique','user','using','values','varchar','variadic','verbose','when',
+        'where','window','with','xmlattributes','xmlconcat','xmlelement','xmlexists','xmlforest','xmlnamespaces',
+        'xmlparse','xmlpi','xmlroot','xmlserialize','xmltable') THEN ident
+    ELSE '"' || replace(ident, '"', '""') || '"' END`}},
+	},
+	{
+		Schema: "pg_catalog",
+		Name:   "pg_get_constraintdef",
+		// DuckDB's constraint_text can be empty for self-references and can lose
+		// identifier quoting. Reconstruct FKs from the ordered catalog keys.
+		Definitions: []MacroDefinition{{Params: []string{"constraint_oid", "pretty_bool := false"}, DDL: `(
+    SELECT CASE WHEN contype = 'f' THEN
+        'FOREIGN KEY (' || array_to_string(list_transform(key_names, lambda col: __sys__.quote_ident(col)), ', ')
+        || ') REFERENCES ' || CASE WHEN __sys__.pg_table_is_visible(confrelid) THEN ''
+                                   ELSE __sys__.quote_ident(referenced_schema) || '.' END
+        || __sys__.quote_ident(referenced_table) || '('
+        || array_to_string(list_transform(referenced_key_names, lambda col: __sys__.quote_ident(col)), ', ') || ')'
+        ELSE definition END
+    FROM (SELECT oid AS definition_oid, contype, definition, confrelid, key_names,
+                 referenced_schema, referenced_table, referenced_key_names FROM __sys__.pg_constraint) defs
+    WHERE definition_oid = constraint_oid)`}},
+	},
+	{
 		Schema:       "pg_catalog",
 		Name:         "pg_get_indexdef",
 		IsTableMacro: false,
 		Definitions: []MacroDefinition{
 			{
-				Params: []string{"index_oid"},
-				// Do nothing currently
-				DDL: `''`,
+				Params: []string{"target_oid"},
+				DDL:    `(SELECT sql FROM (SELECT index_oid AS def_oid, sql FROM duckdb_indexes()) defs WHERE def_oid = target_oid)`,
 			},
 			{
-				Params: []string{"index_oid", "column_no", "pretty_bool"},
-				// Do nothing currently
-				DDL: `''`,
+				Params: []string{"target_oid", "column_no", "pretty_bool"},
+				DDL:    `(SELECT terms[column_no] FROM (SELECT indexrelid AS def_oid, terms FROM __sys__.pg_index) defs WHERE def_oid = target_oid)`,
 			},
 		},
 	},

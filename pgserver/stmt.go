@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 
 	"github.com/apecloud/myduckserver/catalog"
+	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/lexbase"
+	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/scanner"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/duckdb/duckdb-go/v2"
 )
@@ -297,14 +300,175 @@ func getPgCatalogRegex() *regexp.Regexp {
 		for _, name := range internalNames {
 			quoted = append(quoted, regexp.QuoteMeta(name))
 		}
-		pgCatalogRegex = regexp.MustCompile(
-			`(?i)\b(FROM|JOIN|INTO)\s+(?:"?pg_catalog"?\.)?(?:"?(` + strings.Join(quoted, "|") + `)"?)`)
+		names := strings.Join(quoted, "|")
+		// A marked comma is a relation separator in a FROM list. Elsewhere,
+		// only three-part column references carry a catalog prefix.
+		pgCatalogRegex = regexp.MustCompile(`(?i)(\b(?:FROM|JOIN|INTO)\s+|,\x00F\x00\s*)(?:"?pg_catalog"?\s*\.\s*)?"?(` + names + `)\b"?(\s*\.)?|(^|[^\w.$"])"?pg_catalog"?\s*\.\s*"?(` + names + `)\b"?(\s*\.)`)
 	})
 	return pgCatalogRegex
 }
 
-func ConvertToSys(sql string) string {
-	return getPgCatalogRegex().ReplaceAllString(RemoveComments(sql), "$1 __sys__.$2")
+const pgOperand = `(?:\x00[0-9]+\x00|\$[0-9]+|(?:"[\w$]+"|[\w$]+)(?:\.(?:"[\w$]+"|[\w$]+))*)`
+
+var (
+	pgRegexOperator = regexp.MustCompile(`(?i)(` + pgOperand + `)\s+OPERATOR\(pg_catalog\.(!?~\*?)\)\s*(` + pgOperand + `)`)
+	pgComparison    = regexp.MustCompile(`(?i)\bOPERATOR\(pg_catalog\.(<>|<=|>=|[=<>]|!?~~\*?)\)`)
+	pgCast          = regexp.MustCompile(`(?i)\bAS\s+(regclass|regtype)\s*\)`)
+	pgCastStart     = regexp.MustCompile(`(?i)\bCAST\s*$`)
+	// psycopg2 exposes PG int2vector as space-separated text. Keep the
+	// underlying list available for pgJDBC's subscript and SQL operations.
+	pgIndexOptions     = regexp.MustCompile(`(?i)\b__sys__\.pg_index\.indoption(\s*,\s*__sys__\.pg_class\.reloptions\b)`)
+	pgQualifiedBuiltin = regexp.MustCompile(`(?i)(^|[^\w.$"])pg_catalog\.(replace|generate_series)\(`)
+	pgJSONBuildObject  = regexp.MustCompile(`(?i)(^|[^\w.$"])(?:pg_catalog\.)?json_build_object\(`)
+	pgProtectedToken   = regexp.MustCompile(`\x00([0-9]+)\x00`)
+	simpleQuotedName   = regexp.MustCompile(`^"[a-zA-Z_][a-zA-Z_0-9$]*"$`)
+)
+
+// ConvertToSys applies compatibility rewrites to executable SQL. Hide literal
+// text while matching, including dollar quotes and quoted punctuation. The PG
+// protocol forbids NUL in SQL, so the sentinels cannot collide with user text.
+func ConvertToSys(query string) string {
+	if strings.IndexByte(query, 0) >= 0 {
+		return query
+	}
+	if !strings.Contains(strings.ToLower(query), "pg_") && !getPgCatalogRegex().MatchString(query) &&
+		!getSimpleStringMatchingRegex().MatchString(query) && !getPgAnyOpRegex().MatchString(query) &&
+		!pgCast.MatchString(query) && !pgJSONBuildObject.MatchString(query) && !getRenamePgCatalogFuncRegex().MatchString(query) {
+		return query
+	}
+	var masked strings.Builder
+	var literals []string
+	end := 0
+	from := []bool{false}
+	tokens := scanner.Inspect(query)
+	for i, tok := range tokens {
+		if tok.ID == lexbase.ERROR {
+			return query
+		}
+		// The scanner skips comments between tokens. Leave whitespace in their
+		// place so adjacent identifiers cannot run together.
+		gap := query[end:tok.Start]
+		if strings.Contains(gap, "/*") || strings.Contains(gap, "--") {
+			masked.WriteByte(' ')
+		} else {
+			masked.WriteString(gap)
+		}
+		raw := strings.TrimRight(query[tok.Start:tok.End], " \t\r\n\f")
+		end = int(tok.Start) + len(raw)
+		// The FROM in IS [NOT] DISTINCT FROM takes an operand, not a relation.
+		distinctFrom := tok.ID == lexbase.FROM && i >= 2 && tokens[i-1].ID == lexbase.DISTINCT &&
+			(tokens[i-2].ID == lexbase.IS || (i >= 3 && tokens[i-2].ID == lexbase.NOT && tokens[i-3].ID == lexbase.IS))
+		if distinctFrom || tok.ID == lexbase.SCONST || tok.ID == lexbase.BCONST || (tok.Quoted && !simpleQuotedName.MatchString(raw)) {
+			masked.WriteByte(0)
+			masked.WriteString(strconv.Itoa(len(literals)))
+			masked.WriteByte(0)
+			literals = append(literals, raw)
+			continue
+		}
+		masked.WriteString(raw)
+		level := len(from) - 1
+		switch tok.ID {
+		case '(':
+			from = append(from, false)
+		case ')':
+			if level > 0 {
+				from = from[:level]
+			}
+		case lexbase.FROM, lexbase.JOIN:
+			from[level] = true
+		case lexbase.SELECT, lexbase.WHERE, lexbase.GROUP, lexbase.HAVING, lexbase.ORDER, lexbase.LIMIT,
+			lexbase.OFFSET, lexbase.UNION, lexbase.INTERSECT, lexbase.EXCEPT, lexbase.WINDOW:
+			from[level] = false
+		case ',':
+			if from[level] {
+				masked.WriteString("\x00F\x00")
+			}
+		}
+	}
+	code := masked.String()
+	sql := getPgCatalogRegex().ReplaceAllStringFunc(code, func(match string) string {
+		m := getPgCatalogRegex().FindStringSubmatch(match)
+		// In FROM pg_class.user_table, pg_class names a user schema.
+		if m[3] != "" {
+			return match
+		}
+		return m[1] + m[4] + "__sys__." + m[2] + m[5] + m[6]
+	})
+	sql = pgRegexOperator.ReplaceAllStringFunc(sql, func(match string) string {
+		m := pgRegexOperator.FindStringSubmatch(match)
+		prefix, flags := "", ""
+		if strings.HasPrefix(m[2], "!") {
+			prefix = "NOT "
+		}
+		if strings.HasSuffix(m[2], "*") {
+			flags = ", 'i'"
+		}
+		return prefix + "regexp_matches(" + m[1] + ", " + m[3] + flags + ")"
+	})
+	sql = pgComparison.ReplaceAllStringFunc(sql, func(match string) string {
+		op := pgComparison.FindStringSubmatch(match)[1]
+		switch op {
+		case "~~":
+			return "LIKE"
+		case "!~~":
+			return "NOT LIKE"
+		case "~~*":
+			return "ILIKE"
+		case "!~~*":
+			return "NOT ILIKE"
+		default:
+			return op
+		}
+	})
+	sql = rewritePGCasts(sql)
+	sql = pgIndexOptions.ReplaceAllString(sql, "array_to_string(__sys__.pg_index.indoption, ' ') AS indoption${1}")
+	sql = pgQualifiedBuiltin.ReplaceAllString(sql, "${1}${2}(")
+	sql = pgJSONBuildObject.ReplaceAllString(sql, "${1}json_object(")
+	sql = ConvertPgCatalogFuncToSys(sql)
+	sql = ConvertToDuckDBMacro(sql)
+	sql = SimpleStrReplacement(sql)
+	sql = ConvertAnyOp(sql)
+	if sql == code {
+		return query
+	}
+	sql = strings.ReplaceAll(sql, "\x00F\x00", "")
+	return pgProtectedToken.ReplaceAllStringFunc(sql, func(marker string) string {
+		i, _ := strconv.Atoi(marker[1 : len(marker)-1])
+		return literals[i]
+	})
+}
+
+// Only replace the target type of CAST(... AS ...). Nested expressions are
+// common in column reflection, and a SELECT alias may also precede a ')'.
+func rewritePGCasts(sql string) string {
+	var out strings.Builder
+	last := 0
+	for _, match := range pgCast.FindAllStringSubmatchIndex(sql, -1) {
+		depth := 0
+		for i := match[0] - 1; i >= 0; i-- {
+			if sql[i] == ')' {
+				depth++
+			}
+			if sql[i] != '(' {
+				continue
+			}
+			if depth > 0 {
+				depth--
+				continue
+			}
+			if pgCastStart.MatchString(sql[:i]) {
+				out.WriteString(sql[last:match[2]])
+				out.WriteString("VARCHAR")
+				last = match[3]
+			}
+			break
+		}
+	}
+	if last == 0 {
+		return sql
+	}
+	out.WriteString(sql[last:])
+	return out.String()
 }
 
 var (
@@ -369,21 +533,7 @@ var (
 	initMacroRegex       sync.Once
 )
 
-// This function will return a regex that matches all function names
-// in the list of InternalMacros. And they will have optional "pg_catalog." prefix.
-// However, if the schema is not "pg_catalog", it will not be matched.
-// e.g.
-// SELECT pg_catalog.abc(123, 'test') AS result1,
-//
-//	defg('hello', world) AS result2,
-//	user.abc(1) AS result3,
-//	pg_catalog.xyz(456) AS result4
-//
-// FROM my_table;
-// If the function names in the list of InternalMacros are "pg_catalog.abc" and "pg_catalog.defg",
-// Then the matched function names will be "pg_catalog.abc" and "defg".
-// The "user.abc" and "pg_catalog.xyz" will not be matched. Because for "user.abc", the schema is "user" and for
-// "pg_catalog.xyz", the function name is "xyz".
+// Match compatibility functions with an optional pg_catalog qualifier.
 func getRenamePgCatalogFuncRegex() *regexp.Regexp {
 	initRenameMacroRegex.Do(func() {
 		var internalNames []string
@@ -397,49 +547,14 @@ func getRenamePgCatalogFuncRegex() *regexp.Regexp {
 
 		namesAlt := strings.Join(internalNames, "|")
 
-		// Compile the regex
-		// The pattern matches:
-		// - Branch A: "pg_catalog.<funcName>("
-		// - Branch B: "<funcName>(" without a preceding "."
-		pattern := `(?i)(?:pg_catalog\.("?(?:` + namesAlt + `)"?)\(|(^|[^\.])("?(?:` + namesAlt + `)"?)\()`
+		pattern := `(?i)(^|[^\w.$"])(?:pg_catalog\.)?("?(?:` + namesAlt + `)"?)\(`
 		renameMacroRegex = regexp.MustCompile(pattern)
 	})
 	return renameMacroRegex
 }
 
-// Replaces all matching function names in the query with "__sys__.<funcName>".
-// e.g.
-// SELECT pg_catalog.abc(123, 'test') AS result1,
-//
-//	defg('hello', world) AS result2,
-//	user.abc(1) AS result3,
-//	pg_catalog.xyz(456) AS result4
-//
-// If the function names in the list of InternalMacros are "pg_catalog.abc" and "pg_catalog.defg".
-// After the replacement, the query will be:
-// SELECT __sys__.abc(123, 'test') AS result1,
-//
-//	__sys__.defg('hello', world) AS result2,
-//	user.abc(1) AS result3,
-//	pg_catalog.xyz(456) AS result4
 func ConvertPgCatalogFuncToSys(sql string) string {
-	re := getRenamePgCatalogFuncRegex()
-	return re.ReplaceAllStringFunc(sql, func(m string) string {
-		sub := re.FindStringSubmatch(m)
-		// sub[1]  => Function name from branch A (pg_catalog.<func>)
-		// sub[2]  => Matches from branch B (^|[^.]), not the function name
-		// sub[3]  => Function name from branch B
-		var funcName string
-		if sub[1] != "" {
-			// Matched branch A
-			funcName = sub[1]
-		} else {
-			// Matched branch B
-			funcName = sub[3]
-		}
-		// Return __sys__.<funcName>(
-		return "__sys__." + funcName + "("
-	})
+	return getRenamePgCatalogFuncRegex().ReplaceAllString(sql, "${1}__sys__.${2}(")
 }
 
 // This function will return a regex that matches all function names
@@ -493,28 +608,8 @@ func getPgFuncRegex() *regexp.Regexp {
 	return macroRegex
 }
 
-// Wraps all table macro calls in "(FROM ...)".
-// e.g.
-// If the function names in the list of InternalMacros are "information_schema._pg_expandarray"(Table Macro)
-// and "udf.mul"(Scalar Macro).
-//
-// For the SQL string:
-// SELECT
-//
-//	(information_schema._pg_expandarray(my_key_indexes)).x,
-//	information_schema._pg_expandarray(my_col_indexes),
-//	udf.mul(a, b, c)
-//
-// FROM my_table;
-//
-// After the replacement, the query will be:
-// SELECT
-//
-//	(FROM information_schema._pg_expandarray(my_key_indexes)).x,
-//	(FROM information_schema._pg_expandarray(my_col_indexes)),
-//	udf.mul(a, b, c)
-//
-// FROM my_table;
+// Expand the table macro in a SELECT projection. DuckDB zips multiple
+// unnests, preserving both the key column and its ordinal for composite keys.
 func ConvertToDuckDBMacro(sql string) string {
 	return getPgFuncRegex().ReplaceAllStringFunc(sql, func(match string) string {
 		// Split the match into components using the regex's capturing groups.
@@ -536,12 +631,6 @@ func ConvertToDuckDBMacro(sql string) string {
 			}
 		}
 
-		// If the macro call is already wrapped in "(FROM ...)", skip wrapping it again.
-		if strings.HasPrefix(macroCall, "(FROM ") {
-			return match
-		}
-
-		// Wrap the macro call in "(FROM ...)" and preserve surrounding parentheses.
-		return leftParens + "(FROM " + macroCall + ")" + rightParens
+		return leftParens + "unnest(ARRAY(FROM " + macroCall + "))" + rightParens
 	})
 }

@@ -255,62 +255,6 @@ var selectionConversions = []SelectionConversion{
 		},
 		isConstQuery: true,
 	},
-	{
-		needConvert: func(query *ConvertedStatement) bool {
-			sql := RemoveComments(query.String)
-			// TODO(sean): Evaluate the conditions by iterating over the AST.
-			return getPgCatalogRegex().MatchString(sql)
-		},
-		doConvert: func(h *ConnectionHandler, query *ConvertedStatement) error {
-			sqlStr := ConvertToSys(query.String)
-			query.String = sqlStr
-			return nil
-		},
-	},
-	{
-		needConvert: func(query *ConvertedStatement) bool {
-			sql := RemoveComments(query.String)
-			// TODO(sean): Evaluate the conditions by iterating over the AST.
-			return getRenamePgCatalogFuncRegex().MatchString(sql) || getPgFuncRegex().MatchString(sql)
-		},
-		doConvert: func(h *ConnectionHandler, query *ConvertedStatement) error {
-			var sqlStr string
-			if getRenamePgCatalogFuncRegex().MatchString(query.String) {
-				sqlStr = ConvertPgCatalogFuncToSys(query.String)
-			} else {
-				sqlStr = query.String
-			}
-			sqlStr = ConvertToDuckDBMacro(sqlStr)
-			query.String = sqlStr
-			return nil
-		},
-	},
-	{
-		needConvert: func(query *ConvertedStatement) bool {
-			sqlStr := RemoveComments(query.String)
-			// TODO(sean): Evaluate the conditions by iterating over the AST.
-			return getSimpleStringMatchingRegex().MatchString(sqlStr)
-		},
-		doConvert: func(h *ConnectionHandler, query *ConvertedStatement) error {
-			sqlStr := RemoveComments(query.String)
-			sqlStr = SimpleStrReplacement(sqlStr)
-			query.String = sqlStr
-			return nil
-		},
-	},
-	{
-		needConvert: func(query *ConvertedStatement) bool {
-			sqlStr := RemoveComments(query.String)
-			// TODO: Evaluate the conditions by iterating over the AST.
-			return getPgAnyOpRegex().MatchString(sqlStr)
-		},
-		doConvert: func(h *ConnectionHandler, query *ConvertedStatement) error {
-			sqlStr := RemoveComments(query.String)
-			sqlStr = ConvertAnyOp(sqlStr)
-			query.String = sqlStr
-			return nil
-		},
-	},
 }
 
 // The key is the statement tag of the query.
@@ -333,6 +277,7 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 					}
 				}
 			}
+			query.String = ConvertToSys(query.String)
 			return false, nil
 		},
 		Handler: func(h *ConnectionHandler, query ConvertedStatement) (bool, error) {
@@ -348,6 +293,11 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 					}
 					converted = true
 				}
+			}
+			catalogSQL := ConvertToSys(convertedStatement.String)
+			if catalogSQL != convertedStatement.String {
+				converted = true
+				convertedStatement.String = catalogSQL
 			}
 			if converted {
 				return true, h.run(convertedStatement)
