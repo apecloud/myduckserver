@@ -106,10 +106,10 @@ var InternalMacros = []InternalMacro{
 			Params: []string{"needle", "items", "arg_types"},
 			// MySQL chooses one comparison mode for the whole expression, even on
 			// rows where a typed column is NULL. Untyped NULL literals are neutral.
-			// Bind the inputs once outside the lambda so scalar subqueries and
-			// volatile values can be compared more than once without rerunning them.
-			DDL: `list_transform([{'needle': needle, 'items': items, 'types': arg_types}], args -> coalesce(CASE
-				WHEN args['needle'] IS NULL THEN 0
+			// The caller binds a computed needle before passing it here. Keep the
+			// candidate list inside the non-NULL branch so NULL rows skip it.
+			DDL: `CASE WHEN needle IS NULL THEN 0 ELSE
+				list_transform([{'needle': needle, 'items': items, 'types': arg_types}], args -> coalesce(CASE
 				WHEN list_has_all(['VARCHAR', typeof(NULL)], args['types'])
 				THEN list_position(list_transform(args['items'], v -> lower(cast(v AS VARCHAR))), lower(cast(args['needle'] AS VARCHAR)))
 				WHEN list_has_all(['VARCHAR', 'BLOB', typeof(NULL)], args['types'])
@@ -117,7 +117,7 @@ var InternalMacros = []InternalMacro{
 				WHEN NOT list_has_any(['VARCHAR', 'BLOB'], args['types'])
 				THEN list_position(list_transform(args['items'], v -> v = args['needle']), true)
 				ELSE list_position(list_transform(args['items'], v -> __sys__.mysql_number(v)), __sys__.mysql_number(args['needle']))
-			END, 0))[1]`,
+			END, 0))[1] END`,
 		}},
 	},
 	{
