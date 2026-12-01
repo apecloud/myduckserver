@@ -20,7 +20,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "XOR coerces the operand before NOT",
 			input:    "SELECT v XOR NOT v FROM t",
-			expected: "SELECT __SYS__.MYSQL_TRUTH(v) <> NOT (__SYS__.MYSQL_TRUTH(v)) FROM t",
+			expected: "SELECT (__SYS__.MYSQL_NUMBER(v) <> 0) <> NOT ((__SYS__.MYSQL_NUMBER(v) <> 0)) FROM t",
 		},
 		{
 			name:     "NOT LIKE keeps negation",
@@ -85,12 +85,12 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "XOR expands to DuckDB boolean form",
 			input:    "SELECT i FROM t WHERE i XOR i",
-			expected: "SELECT i FROM t WHERE __SYS__.MYSQL_TRUTH(i) <> __SYS__.MYSQL_TRUTH(i)",
+			expected: "SELECT i FROM t WHERE (__SYS__.MYSQL_NUMBER(i) <> 0) <> (__SYS__.MYSQL_NUMBER(i) <> 0)",
 		},
 		{
 			name:     "nested XOR does not emit XOR keyword",
 			input:    "SELECT i XOR i XOR i FROM t",
-			expected: "SELECT __SYS__.MYSQL_TRUTH(__SYS__.MYSQL_TRUTH(i) <> __SYS__.MYSQL_TRUTH(i)) <> __SYS__.MYSQL_TRUTH(i) FROM t",
+			expected: "SELECT (__SYS__.MYSQL_NUMBER((__SYS__.MYSQL_NUMBER(i) <> 0) <> (__SYS__.MYSQL_NUMBER(i) <> 0)) <> 0) <> (__SYS__.MYSQL_NUMBER(i) <> 0) FROM t",
 		},
 		{
 			name:     "parenthesized JOIN without ON becomes CROSS JOIN",
@@ -174,9 +174,9 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT LIST_EXTRACT(['a', 'b'], i) FROM mytable",
 		},
 		{
-			name:     "FIELD becomes list_position",
+			name:     "FIELD retains input types for comparison",
 			input:    "SELECT FIELD(i, '1', '2', '3') FROM mytable",
-			expected: "SELECT COALESCE(LIST_POSITION(['1', '2', '3'], i), 0) FROM mytable",
+			expected: "SELECT __SYS__.MYSQL_FIELD(CAST(i AS VARIANT), [CAST('1' AS VARIANT), CAST('2' AS VARIANT), CAST('3' AS VARIANT)]) FROM mytable",
 		},
 		{
 			name:     "ADDDATE interval becomes date plus interval",

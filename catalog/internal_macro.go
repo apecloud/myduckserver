@@ -56,12 +56,28 @@ var InternalMacros = []InternalMacro{
 	},
 	{
 		Schema: SchemaNameSYS,
-		Name:   "mysql_truth",
+		Name:   "mysql_number",
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},
 			DDL: `coalesce(try_cast(v AS DOUBLE),
 				try_cast(regexp_extract(cast(v AS VARCHAR), '^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
-				if(v IS NULL, NULL, 0)) <> 0`,
+				if(v IS NULL, NULL, 0))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_field",
+		Definitions: []MacroDefinition{{
+			Params: []string{"needle", "items"},
+			// Keep exact numeric comparisons when all arguments are numeric. MySQL
+			// compares an all-string argument list as strings and a mixed list as doubles.
+			DDL: `coalesce(list_position(list_transform(items, v ->
+				CASE WHEN variant_typeof(needle) = 'VARCHAR' AND list_bool_and(list_transform(items, x -> variant_typeof(x) = 'VARCHAR'))
+					THEN lower(cast(v AS VARCHAR)) = lower(cast(needle AS VARCHAR))
+				WHEN variant_typeof(needle) <> 'VARCHAR' AND NOT list_bool_or(list_transform(items, x -> variant_typeof(x) = 'VARCHAR'))
+					THEN v = needle
+				ELSE __sys__.mysql_number(cast(v AS VARCHAR)) = __sys__.mysql_number(cast(needle AS VARCHAR))
+				END), true), 0)`,
 		}},
 	},
 	{

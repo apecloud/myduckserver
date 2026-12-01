@@ -594,7 +594,7 @@ def rewrite_mysql_for_duckdb(node):
         def truth(e):
             if isinstance(e, exp.Not):
                 return exp.Not(this=exp.paren(truth(e.this)))
-            return exp.Anonymous(this="__sys__.mysql_truth", expressions=[e.transform(rewrite_mysql_for_duckdb)])
+            return exp.paren(exp.NEQ(this=exp.Anonymous(this="__sys__.mysql_number", expressions=[e.transform(rewrite_mysql_for_duckdb)]), expression=exp.Literal.number(0)))
         return exp.NEQ(this=truth(node.this), expression=truth(node.expression))
     # DuckDB has no AUTO_INCREMENT; map it to IDENTITY.
     if isinstance(node, exp.ColumnDef):
@@ -826,18 +826,9 @@ def rewrite_mysql_for_duckdb(node):
         )
     # MySQL FIELD(str, a, b, ...) is 1-based index or 0.
     if isinstance(node, exp.Anonymous) and str(node.this).lower() == "field" and len(node.expressions) >= 2:
-        needle = node.expressions[0]
-        items = list(node.expressions[1:])
-        return exp.Anonymous(
-            this="coalesce",
-            expressions=[
-                exp.Anonymous(
-                    this="list_position",
-                    expressions=[exp.Array(expressions=items), needle],
-                ),
-                exp.Literal.number(0),
-            ],
-        )
+        values = [exp.cast(arg.transform(rewrite_mysql_for_duckdb), "VARIANT", dialect="duckdb")
+                  for arg in node.expressions]
+        return exp.Anonymous(this="__sys__.mysql_field", expressions=[values[0], exp.Array(expressions=values[1:])])
     # MySQL ADDDATE/SUBDATE -> date +/- INTERVAL. Bare numbers are days.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("ADDDATE", "DATE_ADD", "SUBDATE", "DATE_SUB") and len(node.expressions) == 2:
         base, delta = node.expressions
