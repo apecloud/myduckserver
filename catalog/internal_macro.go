@@ -71,6 +71,17 @@ var InternalMacros = []InternalMacro{
 	},
 	{
 		Schema: "pg_catalog",
+		Name:   "pg_table_is_visible",
+		// Without an explicit schema SQLAlchemy asks which relation of each
+		// name would be resolved on the current connection's search path.
+		Definitions: []MacroDefinition{{Params: []string{"relation_oid"}, DDL: `(SELECT visible FROM (
+    SELECT c.oid AS visibility_oid, list_contains(current_schemas(true), n.nspname) AND
+        row_number() OVER (PARTITION BY c.relname ORDER BY list_position(current_schemas(true), n.nspname) NULLS LAST) = 1 AS visible
+    FROM __sys__.pg_class c JOIN __sys__.pg_namespace n ON c.relnamespace = n.oid
+) visibility WHERE visibility_oid = relation_oid)`}},
+	},
+	{
+		Schema: "pg_catalog",
 		Name:   "pg_get_serial_sequence",
 		// A nextval default in DuckDB does not imply PG sequence ownership.
 		Definitions: []MacroDefinition{{Params: []string{"relation_name", "column_name"}, DDL: "NULL::VARCHAR"}},

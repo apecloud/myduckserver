@@ -152,13 +152,23 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 			require.NoError(t, err)
 			schemas, err := pgx.CollectRows(rows, pgx.RowTo[string])
 			require.NoError(t, err)
-			require.Contains(t, schemas, "public")
+			require.ElementsMatch(t, []string{"public", "information_schema"}, schemas)
 			rows, err = conn.Query(ctx, `SELECT pg_catalog.pg_class.relname
 				FROM pg_catalog.pg_class JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
 				WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r','p']) AND pg_catalog.pg_class.relpersistence != 't'
 				AND pg_catalog.pg_namespace.nspname = $1`, "public")
 			require.NoError(t, err)
 			tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"mydu4_account", "mydu4_entry"}, tables)
+
+			// Captured SQLAlchemy get_table_names() without an explicit schema.
+			rows, err = conn.Query(ctx, `SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class
+				JOIN pg_catalog.pg_namespace ON pg_catalog.pg_namespace.oid = pg_catalog.pg_class.relnamespace
+				WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r','p']) AND pg_catalog.pg_class.relpersistence != 't'
+				AND pg_catalog.pg_table_is_visible(pg_catalog.pg_class.oid) AND pg_catalog.pg_namespace.nspname != 'pg_catalog'`)
+			require.NoError(t, err)
+			tables, err = pgx.CollectRows(rows, pgx.RowTo[string])
 			require.NoError(t, err)
 			require.ElementsMatch(t, []string{"mydu4_account", "mydu4_entry"}, tables)
 

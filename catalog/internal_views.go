@@ -49,22 +49,19 @@ WHERE
 	{
 		Schema: "__sys__",
 		Name:   "pg_namespace",
-		// Static pg_catalog rows plus live user schemas. Metabase lists schemas
-		// from pg_namespace, while CREATE DATABASE only creates a DuckDB schema.
-		DDL: `SELECT oid, nspname, nspowner, nspacl FROM __sys__.pg_namespace_catalog
-UNION ALL
-SELECT
-    (200000 + (hash(s.schema_name)::UBIGINT % 800000000))::BIGINT AS oid,
-    s.schema_name AS nspname,
-    10::BIGINT AS nspowner,
-    CAST(NULL AS VARCHAR) AS nspacl
-FROM (
-    SELECT DISTINCT schema_name
-    FROM information_schema.schemata
+		// Keep seeded OIDs for the PG system schemas and for live user schemas.
+		// Sample namespaces from the original catalog dump may not exist locally.
+		DDL: `WITH live AS (
+    SELECT DISTINCT schema_name FROM information_schema.schemata
     WHERE catalog_name NOT IN ('system', 'temp', 'memory')
       AND schema_name NOT IN ('__sys__', 'mysql', 'performance_schema', 'main')
-      AND schema_name NOT IN (SELECT nspname FROM __sys__.pg_namespace_catalog)
-) s`,
+)
+SELECT oid, nspname, nspowner, nspacl FROM __sys__.pg_namespace_catalog
+WHERE nspname IN ('pg_catalog', 'information_schema', 'pg_toast') OR nspname IN (SELECT schema_name FROM live)
+UNION ALL
+SELECT (200000 + (hash(s.schema_name)::UBIGINT % 800000000))::BIGINT AS oid,
+    s.schema_name AS nspname, 10::BIGINT AS nspowner, CAST(NULL AS VARCHAR) AS nspacl
+FROM live s WHERE s.schema_name NOT IN (SELECT nspname FROM __sys__.pg_namespace_catalog)`,
 	},
 	{
 		Schema: "__sys__",
