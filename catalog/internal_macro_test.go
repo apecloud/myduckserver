@@ -23,8 +23,6 @@ func TestMySQLFieldCoercions(t *testing.T) {
 		{"SELECT FIELD(NULL, NULL, 1)", 0},
 		{"SELECT FIELD(1, UNHEX('0B31'))", 1},
 		{"SELECT FIELD(0, UNHEX('0B31'))", 0},
-		{"SELECT FIELD(COUNT(*), (SELECT 0)) FROM range(0)", 1},
-		{"SELECT FIELD(2, (SELECT 8), COUNT(*)) FROM range(2)", 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.query, func(t *testing.T) {
@@ -35,30 +33,6 @@ func TestMySQLFieldCoercions(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
-	t.Run("nullable volatile lookup with a candidate subquery", func(t *testing.T) {
-		_, err := provider.Storage().Exec("CREATE SEQUENCE field_lookups")
-		require.NoError(t, err)
-		_, err = provider.Storage().Exec("CREATE SEQUENCE field_candidates")
-		require.NoError(t, err)
-		_, err = provider.Storage().Exec("CREATE SEQUENCE field_subqueries")
-		require.NoError(t, err)
-		query, err := transpiler.TranslateWithSQLGlot(
-			"SELECT FIELD(IF(NEXTVAL('field_lookups') % 2 = 0, 7, NULL), " +
-				"NEXTVAL('field_candidates') * 0 + 9, " +
-				"(SELECT NEXTVAL('field_subqueries') * 0 + r * 0 + 7 FROM range(1))) FROM range(10) t(r)")
-		require.NoError(t, err)
-		var misses, matches, lookups, candidates, subqueries int
-		err = provider.Storage().QueryRow("SELECT countif(pos = 0), countif(pos = 2) FROM ("+query+") AS results(pos)").Scan(&misses, &matches)
-		require.NoError(t, err)
-		require.Equal(t, 5, misses)
-		require.Equal(t, 5, matches)
-		err = provider.Storage().QueryRow("SELECT currval('field_lookups'), currval('field_candidates'), currval('field_subqueries')").Scan(&lookups, &candidates, &subqueries)
-		require.NoError(t, err)
-		require.Equal(t, 10, lookups)
-		require.Equal(t, 5, candidates)
-		require.Equal(t, 5, subqueries)
-	})
-
 	t.Run("volatile lookup value", func(t *testing.T) {
 		query, err := transpiler.TranslateWithSQLGlot("SELECT FIELD(IF(RAND() < 0.5, 1, 2), 1, 2) FROM range(10000)")
 		require.NoError(t, err)

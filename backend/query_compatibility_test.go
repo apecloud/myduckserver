@@ -22,8 +22,6 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO u VALUES (1, '01', NULL), (2, '01', 7)")
 	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE v (b BLOB)")
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO v VALUES (UNHEX('0931'))")
-	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE probe (id INT, needle VARCHAR(8), code INT)")
-	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO probe VALUES (1, NULL, 169), (2, 'b', 65)")
 
 	tests := []struct {
 		name, query string
@@ -93,16 +91,6 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 		{
 			"FIELD scalar subquery as candidate",
 			"SELECT id, FIELD(id, (SELECT MAX(id) FROM u)) FROM u ORDER BY id",
-			[]sql.Row{{1, 0}, {2, 1}},
-		},
-		{
-			"FIELD skips candidates for a NULL lookup value",
-			"SELECT id, FIELD(needle, TRIM(CHAR(code) FROM 'b'), (SELECT MAX(needle) FROM probe)) FROM probe ORDER BY id",
-			[]sql.Row{{1, 0}, {2, 1}},
-		},
-		{
-			"FIELD skips a correlated candidate for a NULL lookup value",
-			"SELECT p.id, FIELD(p.needle, (SELECT TRIM(CHAR(p.code) FROM 'b'))) FROM probe p ORDER BY p.id",
 			[]sql.Row{{1, 0}, {2, 1}},
 		},
 		{

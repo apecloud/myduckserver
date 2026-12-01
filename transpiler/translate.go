@@ -825,30 +825,6 @@ def rewrite_mysql_for_duckdb(node):
             this="list_extract",
             expressions=[exp.Array(expressions=items), idx],
         )
-    # DuckDB does not allow subqueries inside a lambda. A list correlation
-    # keeps a materialized lookup local to each row, including duplicate rows.
-    if isinstance(node, exp.Select) and node.args.get("from_"):
-        scoped_fields = [f for f in node.walk(prune=lambda e: e is not node and isinstance(e, exp.Query))
-                         if isinstance(f, exp.Anonymous) and str(f.this).lower() == "field" and f.expressions
-                         and not isinstance(f.expressions[0], (exp.Column, exp.Literal, exp.Null))
-                         and not any(isinstance(x, (exp.AggFunc, exp.Window)) for x in f.expressions[0].walk(
-                             prune=lambda e: isinstance(e, exp.Query)))
-                         and any(a.find(exp.Query) for a in f.expressions[1:])]
-        if scoped_fields:
-            labels = {i.name.lower() for i in node.find_all(exp.Identifier)}
-            marker = "__mysql_field_row"
-            while marker in labels:
-                marker += "_"
-            source = exp.select(exp.alias_(exp.Array(expressions=[exp.true()]), marker)).subquery(marker)
-            node.set("joins", [exp.Join(this=source, kind="CROSS")] + (node.args.get("joins") or []))
-            for projection in node.expressions:
-                if isinstance(projection, exp.Star):
-                    projection.append("except_", exp.column(marker, table=marker))
-            grouped = node.args.get("group") or any(_has_outer_agg(e) for e in node.expressions)
-            for field_node in scoped_fields:
-                field_node.meta["field_row"] = marker
-                parent = field_node.find_ancestor(exp.Where, exp.Join, exp.Group, exp.AggFunc, exp.Select, exp.Window)
-                field_node.meta["field_group"] = bool(grouped and isinstance(parent, (exp.Select, exp.Window)))
     # MySQL FIELD(str, a, b, ...) is 1-based index or 0.
     if isinstance(node, exp.Anonymous) and str(node.this).lower() == "field" and len(node.expressions) >= 2:
         args = [arg.transform(rewrite_mysql_for_duckdb) for arg in node.expressions]
@@ -857,63 +833,9 @@ def rewrite_mysql_for_duckdb(node):
         values = [exp.cast(arg, "VARIANT", dialect="duckdb") for arg in args]
         # SQLGlot emits ARRAY(subquery) for exp.Array when its first item
         # contains a SELECT. LIST_VALUE keeps every scalar argument in the list.
-        def field(needle, items):
-            return exp.Anonymous(this="__sys__.mysql_field",
-                                 expressions=[needle, exp.Anonymous(this="list_value", expressions=items),
-                                              exp.Anonymous(this="list_value", expressions=types)])
-        simple = isinstance(args[0], (exp.Column, exp.Literal, exp.Null))
-        if isinstance(args[0], exp.Literal) or (simple and not any(v.find(exp.Query) for v in values[1:])):
-            return field(values[0], values[1:])
-        names = {i.name.lower() for arg in args for i in arg.find_all(exp.Identifier)}
-        name = "__mysql_field_args"
-        while name in names:
-            name += "_"
-        # Capture scalar subqueries outside the lambda. Build the rest of
-        # each candidate only after the macro has checked the lookup.
-        inputs = [exp.PropertyEQ(this=exp.to_identifier("needle"), expression=values[0])]
-        def capture_subquery(sq):
-            # IN and EXISTS consume a relation. Capture the predicate as a
-            # whole so a multi-row query keeps its original cardinality.
-            predicate_query = (isinstance(sq, exp.Exists)
-                               or (isinstance(sq, exp.In) and sq.args.get("query") is not None)
-                               or (isinstance(sq, exp.Predicate) and isinstance(sq.expression, (exp.Any, exp.All))
-                                   and sq.expression.find(exp.Query)))
-            if not (isinstance(sq, exp.Subquery) or predicate_query):
-                return sq
-            key = "query" + str(len(inputs))
-            inputs.append(exp.PropertyEQ(this=exp.to_identifier(key), expression=sq))
-            return exp.Dot(this=exp.to_identifier(name), expression=exp.to_identifier(key))
-        items = [v.transform(capture_subquery) for v in values[1:]]
-        lookup = exp.Dot(this=exp.to_identifier(name), expression=exp.to_identifier("needle"))
-        packed = exp.Struct(expressions=inputs)
-        marker = node.meta.get("field_row")
-        outer_slot = any(isinstance(x, (exp.AggFunc, exp.Window)) for x in args[0].walk(
-            prune=lambda e: isinstance(e, exp.Query)))
-        scope = node.find_ancestor(exp.Select)
-        single_row = scope is not None and not scope.args.get("from_")
-        if len(inputs) > 1 and not outer_slot and (simple or marker or single_row):
-            # Materialize the lookup and filter the captured queries. The
-            # comparison and its other arguments stay in their original scope.
-            source = name + "_input"
-            while source in names:
-                source += "_"
-            bound = exp.column(name, table=source)
-            binding = exp.select(exp.alias_(values[0].copy(), name))
-            if marker:
-                correlation = exp.column(marker, table=marker)
-                if node.meta.get("field_group"):
-                    correlation = exp.AnyValue(this=correlation)
-                binding.select(correlation, append=True, copy=False)
-            inputs[0].set("expression", bound.copy())
-            for capture in inputs[1:]:
-                for branch in capture.expression.walk(prune=lambda e: isinstance(e, exp.Select)):
-                    if isinstance(branch, exp.Select):
-                        branch.where(bound.copy().is_(exp.Null()).not_(), copy=False)
-            packed = exp.select(packed).from_(source).with_(source, as_=binding, materialized=True).subquery()
-        return exp.Anonymous(this="list_extract", expressions=[
-            exp.Transform(this=exp.Anonymous(this="list_value", expressions=[packed]),
-                          expression=exp.Lambda(this=field(lookup, items), expressions=[exp.to_identifier(name)])),
-            exp.Literal.number(1)])
+        return exp.Anonymous(this="__sys__.mysql_field",
+                             expressions=[values[0], exp.Anonymous(this="list_value", expressions=values[1:]),
+                                          exp.Anonymous(this="list_value", expressions=types)])
     # MySQL ADDDATE/SUBDATE -> date +/- INTERVAL. Bare numbers are days.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("ADDDATE", "DATE_ADD", "SUBDATE", "DATE_SUB") and len(node.expressions) == 2:
         base, delta = node.expressions
