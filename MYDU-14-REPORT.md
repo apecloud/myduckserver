@@ -75,3 +75,7 @@ CI=true go test -count=1 -v -run '^(TestIssue341PgAuthRejectsWrongPassword|TestN
 ```
 
 The root package passed in 2.090s. All nine SHA-2 wire cases passed, including wrong or missing credentials, a locked native account and an unknown user. The existing authentication, privileges and persistence suites have unconditional skips on main and reported SKIP here. Both PostgreSQL authentication tests passed (package 67.532s), including a server restart with a password-protected root for the MySQL readiness check.
+
+## Initial PR verification (r1)
+
+Verified PR head commit `d2359de4120fbedeadfba52c0f6f84b21d395094`. GitHub completed all 21 checks. Twenty passed, including Password Auth, all three client-compatibility jobs and all four binlog replication jobs. The Go job passed `TestMySQLCachingSHA2Login` and failed in `TestQueriesSimple`. Comparing the complete failing test names against the push run for the PR's main parent `660e6b6d` gave exactly the same 38 leaf failures, with zero additions or removals. MYDU-3 tracks the existing query-engine baseline. [PR checks](https://github.com/apecloud/myduckserver/pull/516/checks) · [PR Go log](https://github.com/apecloud/myduckserver/actions/runs/46581539141/job/142417065381) · [main Go log](https://github.com/apecloud/myduckserver/actions/runs/46580400318)
