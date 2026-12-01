@@ -15,8 +15,8 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 
-	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16))")
-	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b'), (2, 'a'), (3, 'a')")
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16), bin BLOB)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b', 'b'), (2, 'a', 'a'), (3, 'a', NULL)")
 
 	tests := []struct {
 		name, query string
@@ -47,6 +47,11 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			"TRIM nested removal string",
 			"SELECT TRIM(SUBSTRING_INDEX(CONCAT(s, ',rest'), ',', 1) FROM 'bbabb') FROM t WHERE i = 1",
 			[]sql.Row{{"a"}},
+		},
+		{
+			"FIELD binary strings",
+			"SELECT FIELD('never', bin, 'other'), FIELD('A', bin, 'A'), FIELD(bin, 'a', 'b') FROM t ORDER BY i",
+			[]sql.Row{{0, 2, 2}, {0, 2, 1}, {0, 2, 0}},
 		},
 	}
 	for _, tc := range tests {

@@ -42,7 +42,8 @@ var InternalMacros = []InternalMacro{
 		Name:   "mysql_bytes",
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},
-			DDL:    `if(typeof(v) = 'BLOB', cast(v AS BLOB), encode(cast(v AS VARCHAR)))`,
+			DDL: `if(typeof(v) = 'BLOB' OR (typeof(v) = 'VARIANT' AND variant_typeof(cast(v AS VARIANT)) = 'BLOB'),
+				cast(v AS BLOB), encode(cast(v AS VARCHAR)))`,
 		}},
 	},
 	{
@@ -80,14 +81,18 @@ var InternalMacros = []InternalMacro{
 		Definitions: []MacroDefinition{{
 			Params: []string{"needle", "items"},
 			// Keep exact numeric comparisons when all arguments are numeric. MySQL
-			// compares an all-string argument list as strings and a mixed list as doubles.
+			// compares all-string arguments as bytes when any string is binary.
+			// A mixed list of strings and numbers compares as doubles.
 			DDL: `coalesce(CASE
 				WHEN needle IS NULL THEN 0
 				WHEN variant_typeof(needle) = 'VARCHAR' AND
 					list_bool_and(list_transform(items, v -> v IS NULL OR variant_typeof(v) = 'VARCHAR'))
 				THEN list_position(list_transform(items, v -> lower(cast(v AS VARCHAR))), lower(cast(needle AS VARCHAR)))
-				WHEN variant_typeof(needle) <> 'VARCHAR' AND
-					NOT list_bool_or(list_transform(items, v -> variant_typeof(v) = 'VARCHAR'))
+				WHEN variant_typeof(needle) IN ('VARCHAR', 'BLOB') AND
+					list_bool_and(list_transform(items, v -> v IS NULL OR variant_typeof(v) IN ('VARCHAR', 'BLOB')))
+				THEN list_position(list_transform(items, v -> __sys__.mysql_bytes(v)), __sys__.mysql_bytes(needle))
+				WHEN variant_typeof(needle) NOT IN ('VARCHAR', 'BLOB') AND
+					NOT list_bool_or(list_transform(items, v -> variant_typeof(v) IN ('VARCHAR', 'BLOB')))
 				THEN list_position(list_transform(items, v -> v = needle), true)
 				ELSE list_position(list_transform(items, v -> __sys__.mysql_number(cast(v AS VARCHAR))),
 					__sys__.mysql_number(cast(needle AS VARCHAR)))
