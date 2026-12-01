@@ -116,7 +116,9 @@ func (db *DuckBuilder) buildServerSideLoadData(ctx *sql.Context, insert *plan.In
 	if err := isUnderSecureFileDir(secureFileDir, load.File); err != nil {
 		return nil, sql.ErrLoadDataCannotOpen.New(err.Error())
 	}
-	if load.FieldsEscapedBy == `\` {
+	// Let DuckDB decompress named server files and read their original CSV dialect.
+	ext := strings.ToLower(filepath.Ext(load.File))
+	if load.FieldsEscapedBy == `\` && ext != ".gz" && ext != ".zst" {
 		input, err := os.Open(load.File)
 		if err != nil {
 			return nil, sql.ErrLoadDataCannotOpen.New(err.Error())
@@ -225,7 +227,7 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 	if input == nil {
 		result, err = execer.ExecContext(ctx, duckSQL)
 	} else {
-		result, err = streamDecodedLoadData(ctx, input, closeInput, load, filePath, func(runCtx context.Context) (stdsql.Result, error) {
+		result, err = streamDecodedLoadData(ctx, input, closeInput, load, filePath, loadDataMaxLineSize, func(runCtx context.Context) (stdsql.Result, error) {
 			return execer.ExecContext(runCtx, duckSQL)
 		})
 	}
@@ -257,7 +259,7 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 
 // streamDecodedLoadData joins the producer even when DuckDB rejects the
 // statement before opening its FIFO or stops consuming it after a cast error.
-func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func(), load *plan.LoadData, path string, exec func(context.Context) (stdsql.Result, error)) (stdsql.Result, error) {
+func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func(), load *plan.LoadData, path string, maxFieldSize int, exec func(context.Context) (stdsql.Result, error)) (stdsql.Result, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, closeInput)
@@ -269,7 +271,7 @@ func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func
 		pipe, err := os.OpenFile(path, os.O_WRONLY, 0)
 		close(opened)
 		if err == nil {
-			err = decodeLoadData(input, pipe, load)
+			err = decodeLoadData(input, pipe, load, maxFieldSize)
 			if err != nil {
 				cancel() // interrupt the statement before publishing EOF
 			}
@@ -304,7 +306,11 @@ func writeLoadDataCSVOptions(b *strings.Builder, load *plan.LoadData) {
 	b.WriteString(singleQuotedDuckChar(load.FieldsEnclosedBy))
 
 	b.WriteString(", escape = ")
-	b.WriteString(singleQuotedDuckChar(load.FieldsEscapedBy))
+	if load.FieldsEscapedBy == `\` {
+		b.WriteString("''") // historical read_csv behavior for compressed server files
+	} else {
+		b.WriteString(singleQuotedDuckChar(load.FieldsEscapedBy))
+	}
 
 	// > If FIELDS ENCLOSED BY is not empty, a field containing
 	// > the literal word NULL as its value is read as a NULL value.

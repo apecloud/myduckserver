@@ -36,7 +36,7 @@ func TestDecodeLoadData(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			load := &plan.LoadData{FieldsTerminatedBy: test.sep, FieldsEnclosedBy: test.quote, LinesTerminatedBy: test.line, IgnoreNum: test.ignore}
 			var out bytes.Buffer
-			require.NoError(t, decodeLoadData(iotest.OneByteReader(strings.NewReader(test.input)), &out, load))
+			require.NoError(t, decodeLoadData(iotest.OneByteReader(strings.NewReader(test.input)), &out, load, loadDataMaxLineSize))
 			require.Equal(t, test.want, out.String())
 		})
 	}
@@ -46,14 +46,37 @@ func TestDecodeLoadDataCrossesBufferBoundary(t *testing.T) {
 	prefix := strings.Repeat("x", 64*1024-1)
 	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\r\n"}
 	var out bytes.Buffer
-	require.NoError(t, decodeLoadData(strings.NewReader(prefix+"\\\ty\r\n"), &out, load))
+	require.NoError(t, decodeLoadData(strings.NewReader(prefix+"\\\ty\r\n"), &out, load, loadDataMaxLineSize))
 	require.Equal(t, "\""+prefix+"\ty\"\n", out.String())
 }
 
 func TestDecodeLoadDataReadError(t *testing.T) {
 	want := errors.New("interrupted upload")
 	in := io.MultiReader(strings.NewReader("1\tabc\n2\t\\"), iotest.ErrReader(want))
-	require.ErrorIs(t, decodeLoadData(in, io.Discard, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}), want)
+	require.ErrorIs(t, decodeLoadData(in, io.Discard, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}, loadDataMaxLineSize), want)
+}
+
+func TestDecodeLoadDataPeekError(t *testing.T) {
+	load := &plan.LoadData{FieldsTerminatedBy: ",", FieldsEnclosedBy: "\"", LinesTerminatedBy: "\r\n"}
+	for _, tc := range []struct{ name, prefix string }{
+		{"CRLF", "a\r"},
+		{"closing quote", "\"a\""},
+		{"CRLF after closing quote", "\"a\"\r"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// TimeoutReader fails exactly once, on its second read, then returns EOF.
+			src := iotest.TimeoutReader(strings.NewReader(tc.prefix))
+			require.ErrorIs(t, decodeLoadData(src, io.Discard, load, loadDataMaxLineSize), iotest.ErrTimeout)
+		})
+	}
+}
+
+func TestDecodeLoadDataFieldLimit(t *testing.T) {
+	load := &plan.LoadData{FieldsTerminatedBy: ",", FieldsEnclosedBy: "\"", LinesTerminatedBy: "\n"}
+	var out bytes.Buffer
+	require.NoError(t, decodeLoadData(strings.NewReader("1234,abcd"), &out, load, 4))
+	require.Equal(t, "\"1234\",\"abcd\"\n", out.String())
+	require.ErrorContains(t, decodeLoadData(strings.NewReader("\"abcd"), io.Discard, load, 4), "field exceeds max_line_size (4 bytes)")
 }
 
 func TestDecodedLoadDataAbortsFailedRead(t *testing.T) {
@@ -69,20 +92,34 @@ func TestDecodedLoadDataAbortsFailedRead(t *testing.T) {
 	want := errors.New("upload failed")
 	src := io.MultiReader(strings.NewReader(strings.Repeat("123\n", 100000)), iotest.ErrReader(want))
 	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}
-	_, err = streamDecodedLoadData(t.Context(), src, func() {}, load, path, func(ctx context.Context) (stdsql.Result, error) {
-		return db.ExecContext(ctx, "INSERT INTO imported SELECT * FROM read_csv(?, columns={'i':'INTEGER'}, header=false, parallel=false)", path)
-	})
-	require.ErrorIs(t, err, want)
-	var count int
-	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM imported").Scan(&count))
-	require.Zero(t, count)
+	for _, tc := range []struct {
+		name  string
+		input io.Reader
+	}{
+		{"upload error", src},
+		{"oversized field", strings.NewReader(strings.Repeat("123\n", 100000) + "12345")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := streamDecodedLoadData(t.Context(), tc.input, func() {}, load, path, 4, func(ctx context.Context) (stdsql.Result, error) {
+				return db.ExecContext(ctx, "INSERT INTO imported SELECT * FROM read_csv(?, columns={'i':'INTEGER'}, header=false, parallel=false)", path)
+			})
+			if tc.name == "upload error" {
+				require.ErrorIs(t, err, want)
+			} else {
+				require.ErrorContains(t, err, "field exceeds max_line_size (4 bytes)")
+			}
+			var count int
+			require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM imported").Scan(&count))
+			require.Zero(t, count)
+		})
+	}
 }
 
 func TestDecodedLoadDataUnblocksOnBindError(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "input.pipe")
 	require.NoError(t, syscall.Mkfifo(path, 0600))
 	want := errors.New("target missing")
-	_, err := streamDecodedLoadData(t.Context(), strings.NewReader("1\n"), func() {}, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}, path, func(context.Context) (stdsql.Result, error) {
+	_, err := streamDecodedLoadData(t.Context(), strings.NewReader("1\n"), func() {}, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}, path, loadDataMaxLineSize, func(context.Context) (stdsql.Result, error) {
 		return nil, want
 	})
 	require.ErrorIs(t, err, want)

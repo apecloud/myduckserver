@@ -3,14 +3,18 @@ package backend
 import (
 	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 
 	"github.com/dolthub/go-mysql-server/sql/plan"
 )
 
+// read_csv uses DuckDB's default max_line_size (CSVReaderOptions::max_line_size_default).
+const loadDataMaxLineSize = 2_000_000
+
 // decodeLoadData converts MySQL backslash-escaped records into CSV. Retain at
 // most one field so NULL recognition and enclosure handling work across reads.
-func decodeLoadData(src io.Reader, dst io.Writer, load *plan.LoadData) error {
+func decodeLoadData(src io.Reader, dst io.Writer, load *plan.LoadData, maxFieldSize int) error {
 	in := bufio.NewReaderSize(src, 64*1024)
 	out := bufio.NewWriterSize(dst, 64*1024)
 	sep := load.FieldsTerminatedBy[0]
@@ -55,17 +59,6 @@ func decodeLoadData(src io.Reader, dst io.Writer, load *plan.LoadData) error {
 		return nil
 	}
 
-	// The fast path accepts only LF, CR and CRLF.
-	isLineEnd := func(c byte) bool {
-		if c != line[0] {
-			return false
-		}
-		if len(line) == 1 {
-			return true
-		}
-		next, _ := in.Peek(1)
-		return len(next) == 1 && next[0] == line[1]
-	}
 	for {
 		c, err := in.ReadByte()
 		if err == io.EOF {
@@ -110,13 +103,19 @@ func decodeLoadData(src io.Reader, dst io.Writer, load *plan.LoadData) error {
 			}
 		case isQuote && (quoted || c == '\\'):
 			next, err := in.Peek(1)
+			if err != nil && err != io.EOF {
+				return err
+			}
 			if len(next) > 0 && next[0] == c {
 				in.Discard(1)
 			} else if quoted {
 				// Only a following delimiter or EOF closes an enclosure.
 				end := err == io.EOF
 				if len(next) > 0 && next[0] == line[0] {
-					suffix, _ := in.Peek(len(line))
+					suffix, err := in.Peek(len(line))
+					if err != nil && err != io.EOF {
+						return err
+					}
 					end = string(suffix) == line
 				}
 				if end || (len(next) > 0 && next[0] == sep) {
@@ -124,17 +123,36 @@ func decodeLoadData(src io.Reader, dst io.Writer, load *plan.LoadData) error {
 					continue
 				}
 			}
-		case !quoted && isLineEnd(c):
-			in.Discard(len(line) - 1)
-			if err := writeField('\n'); err != nil {
-				return err
+		case !quoted && (c == line[0] || c == sep):
+			lineEnd := c == line[0]
+			if lineEnd && len(line) == 2 { // CRLF
+				next, err := in.Peek(1)
+				if err != nil && err != io.EOF {
+					return err
+				}
+				lineEnd = len(next) == 1 && next[0] == line[1]
 			}
-			continue
-		case !quoted && c == sep:
-			if err := writeField(','); err != nil {
-				return err
+			if lineEnd {
+				in.Discard(len(line) - 1)
+				if err := writeField('\n'); err != nil {
+					return err
+				}
+				continue
 			}
-			continue
+			if c == sep {
+				if err := writeField(','); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		if len(field) == cap(field) {
+			if len(field) == maxFieldSize {
+				return fmt.Errorf("LOAD DATA field exceeds max_line_size (%d bytes)", maxFieldSize)
+			}
+			expanded := make([]byte, len(field), min(maxFieldSize, max(64, 2*cap(field))))
+			copy(expanded, field)
+			field = expanded
 		}
 		field = append(field, c)
 	}

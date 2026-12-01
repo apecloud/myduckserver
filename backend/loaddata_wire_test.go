@@ -1,6 +1,8 @@
 package backend_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -93,4 +95,30 @@ func TestLoadDataWire(t *testing.T) {
 			})
 		}
 	}
+	t.Run("compressed/server", func(t *testing.T) {
+		var data bytes.Buffer
+		writer := gzip.NewWriter(&data)
+		_, err := io.WriteString(writer, tsv(`abc\tdef`, `\N`))
+		require.NoError(t, err)
+		require.NoError(t, writer.Close())
+		path := filepath.Join(dir, "controls.tsv.gz")
+		require.NoError(t, os.WriteFile(path, data.Bytes(), 0600))
+		exec("DELETE FROM imported")
+		exec(fmt.Sprintf("LOAD DATA INFILE '%s' INTO TABLE imported", strings.ReplaceAll(path, "'", "''")))
+		rows, err := conn.QueryContext(ctx, "SELECT i, COALESCE(HEX(s),'NULL'), j FROM imported ORDER BY i")
+		require.NoError(t, err)
+		defer rows.Close()
+		// DuckDB decompresses the file and retains the legacy backslash semantics.
+		for k, want := range []string{"6162635C74646566", "NULL"} {
+			require.True(t, rows.Next())
+			var i, j int
+			var hex string
+			require.NoError(t, rows.Scan(&i, &hex, &j))
+			require.Equal(t, k, i)
+			require.Equal(t, k, j)
+			require.Equal(t, want, hex)
+		}
+		require.False(t, rows.Next())
+		require.NoError(t, rows.Err())
+	})
 }
