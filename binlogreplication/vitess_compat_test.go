@@ -68,7 +68,7 @@ func TestBinlogEventServerIDCompatibility(t *testing.T) {
 	require.Zero(t, serverID)
 }
 
-func TestMySQL267WriteRowsNoCheckConstraintsDecoding(t *testing.T) {
+func TestMySQL267WriteRowsUseSQLForeignKeyHandlingDecoding(t *testing.T) {
 	decode := func(value string) []byte {
 		decoded, err := hex.DecodeString(value)
 		require.NoError(t, err)
@@ -109,13 +109,41 @@ func TestMySQL267WriteRowsNoCheckConstraintsDecoding(t *testing.T) {
 
 	foreignKeyChecksDisabled, unsupported := classifyRowEventFlags(rows.Flags)
 	require.False(t, foreignKeyChecksDisabled)
-	require.Equal(t, uint16(rowFlag_noCheckConstraints), unsupported)
+	require.Zero(t, unsupported)
+}
+
+func TestClassifyRowEventFlagsKnownCombinations(t *testing.T) {
+	cases := []struct {
+		name     string
+		flags    uint16
+		disabled bool
+	}{
+		{"no flags", 0x00, false},
+		{"statement end", 0x01, false},
+		{"no FK checks", 0x02, true},
+		{"statement end without FK checks", 0x03, true},
+		{"SQL FK handling", 0x10, false},
+		{"statement end with SQL FK handling", 0x11, false},
+		{"SQL FK handling without FK checks", 0x12, true},
+		{"statement end with SQL FK handling without FK checks", 0x13, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			disabled, unsupported := classifyRowEventFlags(tc.flags)
+			require.Equal(t, tc.disabled, disabled)
+			require.Zero(t, unsupported)
+		})
+	}
 }
 
 func TestClassifyRowEventFlagsPreservesUnsupportedBits(t *testing.T) {
-	foreignKeyChecksDisabled, unsupported := classifyRowEventFlags(
-		rowFlag_endOfStatement | rowFlag_noForeignKeyChecks | 0x20,
-	)
-	require.True(t, foreignKeyChecksDisabled)
-	require.Equal(t, uint16(0x20), unsupported)
+	// Recognizing SQL FK handling must not also consume other unsupported bits,
+	// including the existing unique-check and complete-row flags.
+	for _, unknown := range []uint16{0x04, 0x08, 0x20, 0x8000, 0x802c} {
+		foreignKeyChecksDisabled, unsupported := classifyRowEventFlags(
+			rowFlag_endOfStatement | rowFlag_noForeignKeyChecks | 0x10 | unknown,
+		)
+		require.True(t, foreignKeyChecksDisabled)
+		require.Equal(t, unknown, unsupported, "input flags: %#x", unknown|0x13)
+	}
 }

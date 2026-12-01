@@ -107,16 +107,19 @@ func newBinlogReplicaApplier(filters *filterConfiguration) *binlogReplicaApplier
 	}
 }
 
-// Row Flags – https://mariadb.com/kb/en/rows_event_v1v2-rows_compressed_event_v1/
+// Row event flags: https://github.com/mysql/mysql-server/blob/mysql-26.7.0/libs/mysql/binlog/event/rows_event.h
 
 // rowFlag_endOfStatement indicates that a row event with this flag set is the last event in a statement.
 const rowFlag_endOfStatement = 0x0001
 const rowFlag_noForeignKeyChecks = 0x0002
 const rowFlag_noUniqueKeyChecks = 0x0004
-const rowFlag_noCheckConstraints = 0x0010
 
 // rowFlag_rowsAreComplete indicates that rows in this event are complete, and contain values for all columns of the table.
 const rowFlag_rowsAreComplete = 0x0008
+
+// rowFlag_useSQLForeignKeyHandling is MySQL's USE_SQL_FOREIGN_KEY_F. It selects
+// SQL-layer foreign key handling, independently of NO_FOREIGN_KEY_CHECKS_F.
+const rowFlag_useSQLForeignKeyHandling = 0x0010
 
 // Go spawns a new goroutine to run the applier's binlog event handler.
 func (a *binlogReplicaApplier) Go(ctx *sql.Context) {
@@ -1267,7 +1270,11 @@ func (a *binlogReplicaApplier) processRowEvent(ctx *sql.Context, event mysql.Bin
 
 func classifyRowEventFlags(flags uint16) (foreignKeyChecksDisabled bool, unsupported uint16) {
 	foreignKeyChecksDisabled = flags&rowFlag_noForeignKeyChecks != 0
-	unsupported = flags &^ (rowFlag_endOfStatement | rowFlag_noForeignKeyChecks)
+	// MyDuck's catalog.Table does not implement sql.ForeignKeyTable, and the
+	// replica writer applies row changes without MySQL SQL-layer FK handling.
+	// Recognize that source mode without changing foreignKeyChecksDisabled;
+	// all other unsupported bits must still reach the caller's SQL error path.
+	unsupported = flags &^ (rowFlag_endOfStatement | rowFlag_noForeignKeyChecks | rowFlag_useSQLForeignKeyHandling)
 	return foreignKeyChecksDisabled, unsupported
 }
 
