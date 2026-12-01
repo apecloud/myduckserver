@@ -433,7 +433,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 		// SQLGlot cannot translate MySQL's `TABLE t` into DuckDB's `FROM t` - it produces `"table" AS t` instead.
 		duckSQL = `FROM ` + catalog.ConnectIdentifiersANSI(n.Database().Name(), n.Name())
 	default:
-		duckSQL, err = transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
+		duckSQL, err = translateDataQuery(ctx, n)
 	}
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
@@ -466,7 +466,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 
 func (b *DuckBuilder) executeDML(ctx *sql.Context, n sql.Node, execer adapter.SQLExecutor, owners ...*stdsql.Conn) (sql.RowIter, error) {
 	// Translate the MySQL query to a DuckDB query
-	duckSQL, err := transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
+	duckSQL, err := translateDataQuery(ctx, n)
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
 	}
@@ -600,6 +600,38 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 	}
 	rewritten, _ := RewriteSQLRelations(query, routes)
 	return rewritten, nil
+}
+
+func translateDataQuery(ctx *sql.Context, node sql.Node) (string, error) {
+	query := queryForTranslation(ctx, node)
+	lower := strings.ToLower(query)
+	if !strings.Contains(lower, "greatest") && !strings.Contains(lower, "least") {
+		return transpiler.TranslateWithSQLGlot(query)
+	}
+
+	// The SQL text alone cannot distinguish numeric extrema from string extrema.
+	tables := &tableAndFuncCollector{ctx: ctx}
+	transform.Walk(tables, node)
+	schema := make(map[string]map[string]map[string]string)
+	for _, table := range tables.tables {
+		db := table.Database().Name()
+		if schema[db] == nil {
+			schema[db] = make(map[string]map[string]string)
+		}
+		columns := make(map[string]string)
+		for _, col := range table.UnderlyingTable().Schema(ctx) {
+			switch {
+			case types.IsInteger(col.Type):
+				columns[col.Name] = "BIGINT"
+			case types.IsTextOnly(col.Type):
+				columns[col.Name] = "VARCHAR"
+			default:
+				columns[col.Name] = "UNKNOWN"
+			}
+		}
+		schema[db][table.UnderlyingTable().Name()] = columns
+	}
+	return transpiler.TranslateWithSQLGlotSchema(query, ctx.GetCurrentDatabase(), schema)
 }
 
 // queryForTranslation preserves the analyzer's GROUP BY name resolution and
