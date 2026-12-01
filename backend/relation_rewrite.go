@@ -80,6 +80,59 @@ type relationSpan struct {
 	parts      []string
 }
 
+// collectDeclaredCTENames records CTE declarations across the statement,
+// including WITH lists nested inside another CTE's body.
+func collectDeclaredCTENames(query string, names map[string]bool) {
+	if !strings.Contains(strings.ToLower(query), "with") {
+		return
+	}
+	tokens := lexSQLForRelations(query)
+	ends := relationGroupEnds(tokens)
+	for i := range tokens {
+		if !wordAt(tokens, i, "with") {
+			continue
+		}
+		j := skipWords(tokens, i+1, "recursive")
+		for isRelationNameToken(tokenAt(tokens, j)) {
+			name := tokens[j].value
+			j++
+			if end, ok := ends[j]; ok { // optional column list
+				j = end + 1
+			}
+			end, ok := ends[j+1]
+			if !wordAt(tokens, j, "as") || !ok {
+				break
+			}
+			names[strings.ToLower(name)] = true
+			if !commaAt(tokens, end+1) {
+				break
+			}
+			j = end + 2
+		}
+	}
+}
+
+// Match parentheses once so nested WITH lists can skip complete bodies.
+func relationGroupEnds(tokens []relationToken) map[int]int {
+	ends := make(map[int]int)
+	var opens []int
+	for i, token := range tokens {
+		if token.kind != relationOther {
+			continue
+		}
+		switch token.value {
+		case "(":
+			opens = append(opens, i)
+		case ")":
+			if n := len(opens); n > 0 {
+				ends[opens[n-1]] = i
+				opens = opens[:n-1]
+			}
+		}
+	}
+	return ends
+}
+
 func relationSpans(tokens []relationToken) []relationSpan {
 	var spans []relationSpan
 	for i := 0; i < len(tokens); i++ {
@@ -88,7 +141,13 @@ func relationSpans(tokens []relationToken) []relationSpan {
 			continue
 		}
 		switch token.value {
-		case "from", "join", "using", "update", "into":
+		case "from":
+			if wordAt(tokens, i-1, "distinct") && (wordAt(tokens, i-2, "is") ||
+				wordAt(tokens, i-2, "not") && wordAt(tokens, i-3, "is")) {
+				continue
+			}
+			fallthrough
+		case "join", "using", "update", "into":
 			span, next := relationList(tokens, i+1, true)
 			spans = append(spans, span...)
 			if next > i+1 {

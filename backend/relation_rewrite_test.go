@@ -1,6 +1,35 @@
 package backend
 
-import "testing"
+import (
+	"maps"
+	"testing"
+)
+
+func TestCollectDeclaredCTENames(t *testing.T) {
+	query := `WITH RECURSIVE "First"(v) AS (
+		WITH nested AS (SELECT 'WITH literal AS ()' AS v)
+		SELECT v FROM nested
+	), /* WITH commented AS () */ "SECOND"(")") AS (
+		SELECT $$), phantom AS ($$ FROM "First"
+	)
+	SELECT * FROM "SECOND"`
+	got := make(map[string]bool)
+	collectDeclaredCTENames(query, got)
+	want := map[string]bool{"first": true, "nested": true, "second": true}
+	if !maps.Equal(got, want) {
+		t.Fatalf("declared CTEs = %v, want %v", got, want)
+	}
+}
+
+func TestRewriteSQLRelationsSkipsDistinctFromOperands(t *testing.T) {
+	routes := map[string]string{"t": `"myduck"."b"."t"`}
+	for _, operator := range []string{"IS DISTINCT FROM", "IS NOT DISTINCT FROM"} {
+		query := "SELECT 84 " + operator + " x.t FROM source AS x"
+		if got, changed := RewriteSQLRelations(query, routes); changed || got != query {
+			t.Errorf("rewrite(%q) = (%q, %v), want unchanged query", query, got, changed)
+		}
+	}
+}
 
 func TestRewriteSQLRelationsSkipsLiteralsAndComments(t *testing.T) {
 	query := "SELECT 'FROM object_table', \"FROM object_table\" AS text FROM object_table AS o /* JOIN object_table */ JOIN local_table l ON l.id = o.id -- FROM object_table\n"

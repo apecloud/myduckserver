@@ -642,7 +642,8 @@ func (prov *DatabaseProvider) PhysicalTableNameForTableWithExecutor(
 	}
 	info := t.ExtraTableInfo()
 	if info.StorageKind() != TableStorageObject {
-		return FullTableName(t.db.catalog, t.db.name, t.name), false, nil
+		database, schema := t.metadataSchema()
+		return FullTableName(database, schema, t.name), false, nil
 	}
 	if prov == nil || prov.duckLake == nil {
 		return "", false, fmt.Errorf("%w: DuckLake service configuration is disabled", ErrInvalidTableStorage)
