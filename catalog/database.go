@@ -641,19 +641,34 @@ func (d *Database) RenameTable(ctx *sql.Context, oldName string, newName string)
 
 // extractViewDefinitions is a helper function to extract view definitions from DuckDB
 func (d *Database) extractViewDefinitions(ctx *sql.Context, schemaName string, viewName string) ([]sql.ViewDefinition, error) {
-	query := `
-		SELECT DISTINCT view_name, sql, comment
+	execer, _, _, release, err := adapter.GetCatalogExecutionSnapshotWithLease(ctx)
+	if err != nil {
+		return nil, ErrDuckDB.New(err)
+	}
+	defer release()
+
+	fromViews := `
 		FROM duckdb_views()
 		WHERE schema_name = ? AND NOT internal
 	`
-	args := []interface{}{schemaName}
+	args := []any{schemaName}
 
 	if viewName != "" {
-		query += " AND view_name = ?"
+		fromViews += " AND view_name = ?"
 		args = append(args, viewName)
+
+		// DuckDB constructs view SQL when it is projected, even on a named miss.
+		var name string
+		err := execer.QueryRowContext(ctx, "SELECT view_name"+fromViews+" LIMIT 1", args...).Scan(&name)
+		if errors.Is(err, stdsql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, ErrDuckDB.New(err)
+		}
 	}
 
-	rows, err := adapter.QueryCatalog(ctx, query, args...)
+	rows, err := execer.QueryContext(ctx, "SELECT DISTINCT view_name, sql, comment"+fromViews, args...)
 	if err != nil {
 		return nil, ErrDuckDB.New(err)
 	}
