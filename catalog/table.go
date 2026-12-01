@@ -38,6 +38,8 @@ type ExtraTableInfo struct {
 	// treated as local for metadata written before table-level storage
 	// selection existed; newly-created tables always write the explicit value.
 	Storage TableStorageKind `json:"storage,omitempty"`
+	// DuckDB stores temporary tables in temp.main, regardless of their MySQL database.
+	TemporaryDatabase string `json:"temporary_database,omitempty"`
 }
 
 // StorageKind returns the effective storage class for this metadata. Missing
@@ -928,7 +930,8 @@ func (t *Table) ModifyComment(ctx *sql.Context, text string) error {
 	defer t.mu.Unlock()
 
 	comment := NewCommentWithMeta(text, t.comment.Meta)
-	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(t.db.catalog, t.db.name, t.name)+` IS '`+comment.Encode()+`'`)
+	catalogName, schemaName := t.metadataSchema()
+	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(catalogName, schemaName, t.name)+` IS '`+comment.Encode()+`'`)
 	if err != nil {
 		return ErrDuckDB.New(err)
 	}

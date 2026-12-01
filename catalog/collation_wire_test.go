@@ -65,6 +65,35 @@ func TestMySQLAlterTableCollation(t *testing.T) {
 		assert.NotContains(t, visible, "PRIMARY KEY")
 		assert.Equal(t, stored, showCreateCollationTable(t, observer, "shadowed"))
 	})
+
+	t.Run("temporary table is scoped to its database", func(t *testing.T) {
+		exec(t, observer, "CREATE DATABASE collation84_b")
+		exec(t, observer, "CREATE TABLE collation84_b.cross_shadowed (stored_v INT PRIMARY KEY) COLLATE utf8mb4_unicode_ci")
+		exec(t, observer, "INSERT INTO collation84_b.cross_shadowed VALUES (84)")
+		exec(t, owner, "CREATE TEMPORARY TABLE cross_shadowed (session_v VARCHAR(20)) COLLATE utf8mb4_general_ci")
+		temporary := showCreateCollationTable(t, owner, "cross_shadowed")
+
+		exec(t, owner, "ALTER TABLE collation84_b.cross_shadowed COLLATE utf8mb4_bin")
+		assert.Equal(t, temporary, showCreateCollationTable(t, owner, "cross_shadowed"))
+		stored := showCreateCollationTable(t, observer, "collation84_b.cross_shadowed")
+		assert.Contains(t, stored, "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+		assert.Contains(t, stored, "`stored_v`")
+		assert.Equal(t, stored, showCreateCollationTable(t, owner, "collation84_b.cross_shadowed"))
+		var value int
+		require.NoError(t, owner.QueryRowContext(ctx, "SELECT stored_v FROM collation84_b.cross_shadowed").Scan(&value))
+		assert.Equal(t, 84, value)
+	})
+
+	t.Run("comment changes only the same-database temporary table", func(t *testing.T) {
+		exec(t, owner, "CREATE TEMPORARY TABLE comment_shadowed (session_v INT) COLLATE utf8mb4_bin")
+		exec(t, observer, "CREATE TABLE comment_shadowed (stored_v INT) COLLATE utf8mb4_unicode_ci COMMENT='stored'")
+		stored := showCreateCollationTable(t, observer, "comment_shadowed")
+		exec(t, owner, "ALTER TABLE comment_shadowed COMMENT='changed'")
+		temporary := showCreateCollationTable(t, owner, "comment_shadowed")
+		assert.Contains(t, temporary, "COMMENT='changed'")
+		assert.Contains(t, temporary, "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+		assert.Equal(t, stored, showCreateCollationTable(t, observer, "comment_shadowed"))
+	})
 }
 
 func showCreateCollationTable(t *testing.T, conn *sql.Conn, table string) string {

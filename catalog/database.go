@@ -136,11 +136,11 @@ func (d *Database) tablesInsensitive(ctx *sql.Context, name string) ([]*Table, e
 
 func (d *Database) findTables(ctx *sql.Context, name string) ([]*Table, error) {
 	rows, err := adapter.QueryCatalog(ctx, `
-		SELECT DISTINCT ON (lower(table_name)) table_name, has_primary_key, comment, temporary
+		SELECT table_name, lower(table_name) AS name_key, has_primary_key, comment, temporary
 		FROM duckdb_tables()
 		WHERE ((database_name = ? AND schema_name = ?) OR temporary)
 		  AND (? = '' OR lower(table_name) = lower(?))
-		ORDER BY lower(table_name), temporary DESC
+		ORDER BY name_key, temporary DESC
 	`, d.catalog, d.name, name, name)
 	if err != nil {
 		return nil, ErrDuckDB.New(err)
@@ -148,14 +148,26 @@ func (d *Database) findTables(ctx *sql.Context, name string) ([]*Table, error) {
 	defer rows.Close()
 
 	var tbls []*Table
+	var shadowedName string
 	for rows.Next() {
-		var tblName string
+		var tblName, nameKey string
 		var hasPrimaryKey, temporary bool
 		var comment stdsql.NullString
-		if err := rows.Scan(&tblName, &hasPrimaryKey, &comment, &temporary); err != nil {
+		if err := rows.Scan(&tblName, &nameKey, &hasPrimaryKey, &comment, &temporary); err != nil {
 			return nil, ErrDuckDB.New(err)
 		}
-		t := NewTable(d, tblName, hasPrimaryKey).withComment(DecodeComment[ExtraTableInfo](comment.String))
+		// A matching temporary table sorts before the permanent table with this key.
+		if nameKey == shadowedName {
+			continue
+		}
+		info := DecodeComment[ExtraTableInfo](comment.String)
+		if temporary {
+			if info.Meta.TemporaryDatabase == "" || info.Meta.TemporaryDatabase != d.name {
+				continue
+			}
+			shadowedName = nameKey
+		}
+		t := NewTable(d, tblName, hasPrimaryKey).withComment(info)
 		t.temporary = temporary
 		tbls = append(tbls, t)
 	}
@@ -333,6 +345,9 @@ func (d *Database) createLocalTableWithExecutor(ctx *sql.Context, name string, s
 		Sequence:   fullSequenceName,
 		Checks:     nil,
 		Storage:    storage.Kind,
+	}
+	if temporary {
+		info.TemporaryDatabase = d.name
 	}
 	b.WriteString(fmt.Sprintf(
 		"; COMMENT ON TABLE %s IS '%s'",
