@@ -463,6 +463,8 @@ func useMySQLCompatibilityVersionExpectations(t *testing.T) {
 	apply(queries.FunctionQueryTests, map[string][]sql.Row{
 		`SELECT version()`:                       {{compatibilityVersion}},
 		`select log2(i) from mytable order by i`: {{0.0}, {1.0}, {1.584962500721156}},
+		// MySQL 8.4 returns a signed integer for MOD on a signed BIGINT column.
+		`SELECT MOD(i, 2) from mytable order by i limit 1`: {{int64(1)}},
 	})
 	t.Cleanup(func() {
 		for _, override := range applied {
@@ -1054,10 +1056,10 @@ func TestAutocommitRecoversAfterQueryError(t *testing.T) {
 	require.Nil(t, ctx.GetTransaction())
 	require.Nil(t, sess.TryGetTxn())
 
-	query := "SELECT UNHEX(s) FROM mytable ORDER BY i LIMIT 1"
+	query := "SELECT s REGEXP '[' FROM mytable ORDER BY i LIMIT 1"
 	ctx = ctx.WithQuery(query)
 	_, _, _, err = e.Query(ctx, query)
-	require.ErrorContains(t, err, "Invalid input for hex digit")
+	require.ErrorContains(t, err, "Invalid Input Error: missing ]: [")
 	require.False(t, ctx.GetIgnoreAutoCommit())
 	require.Nil(t, ctx.GetTransaction())
 	require.Nil(t, sess.TryGetTxn())
@@ -1098,10 +1100,10 @@ func TestExplicitTransactionPreservedAfterQueryError(t *testing.T) {
 	require.NotNil(t, tx)
 	require.NotNil(t, duckTx)
 
-	query := "SELECT UNHEX(s) FROM mytable ORDER BY i LIMIT 1"
+	query := "SELECT s REGEXP '[' FROM mytable ORDER BY i LIMIT 1"
 	ctx = ctx.WithQuery(query)
 	_, _, _, err = e.Query(ctx, query)
-	require.ErrorContains(t, err, "Invalid input for hex digit")
+	require.ErrorContains(t, err, "Invalid Input Error: missing ]: [")
 	require.True(t, ctx.GetIgnoreAutoCommit())
 	require.Same(t, tx, ctx.GetTransaction())
 	require.Same(t, duckTx, sess.TryGetTxn())
