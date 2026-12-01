@@ -455,9 +455,14 @@ func useMySQLCompatibilityVersionExpectations(t *testing.T) {
 			{"autocommit", "ON"}, {"version", compatibilityVersion},
 		},
 		`SHOW VARIABLES LIKE 'VERSION'`: {{"version", compatibilityVersion}},
+		// The upstream logarithm expectations differ from the correctly rounded float64 values by 1 ULP.
+		`select ln(i) from mytable order by i`:     {{0.0}, {0.6931471805599453}, {1.0986122886681098}},
+		`select log10(i) from mytable order by i`:  {{0.0}, {0.3010299956639812}, {0.47712125471966244}},
+		`select log(3, i) from mytable order by i`: {{0.0}, {0.6309297535714574}, {1.0}},
 	})
 	apply(queries.FunctionQueryTests, map[string][]sql.Row{
-		`SELECT version()`: {{compatibilityVersion}},
+		`SELECT version()`:                       {{compatibilityVersion}},
+		`select log2(i) from mytable order by i`: {{0.0}, {1.0}, {1.584962500721156}},
 	})
 	t.Cleanup(func() {
 		for _, override := range applied {
