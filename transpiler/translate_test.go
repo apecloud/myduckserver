@@ -356,7 +356,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "TRIM removes literal substring repetitions",
 			input:    "SELECT TRIM(s FROM 'first row') AS s FROM mytable",
-			expected: "SELECT __SYS__.MYSQL_TRIM_RESULT(FROM_HEX(REGEXP_REPLACE(HEX(__SYS__.MYSQL_BYTES('first row')), FORMAT('^(?:{0})+|(?:{0})+$', HEX(__SYS__.MYSQL_BYTES(s))), '', 'g')), 'first row') AS s FROM mytable",
+			expected: "SELECT __SYS__.MYSQL_TRIM('first row', s, '^(?:{0})+|(?:{0})+$') AS s FROM mytable",
 		},
 		{
 			name:     "GROUP BY wraps non-grouped columns",

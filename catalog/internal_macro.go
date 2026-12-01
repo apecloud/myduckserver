@@ -59,6 +59,19 @@ var InternalMacros = []InternalMacro{
 	},
 	{
 		Schema: SchemaNameSYS,
+		Name:   "mysql_trim",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v", "rem", "pattern"},
+			// The pattern is anchored at whole-byte boundaries. A text source
+			// requires a valid UTF-8 removal string; a binary source accepts any bytes.
+			DDL: `__sys__.mysql_trim_result(from_hex(regexp_replace(
+				hex(__sys__.mysql_bytes(v)),
+				format(pattern, if(typeof(v) = 'BLOB', hex(__sys__.mysql_bytes(rem)),
+					hex(decode(__sys__.mysql_bytes(rem))))), '', 'g')), v)`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
 		Name:   "mysql_char_hex",
 		Definitions: []MacroDefinition{{
 			Params: []string{"n"},

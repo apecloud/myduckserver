@@ -875,15 +875,11 @@ def rewrite_mysql_for_duckdb(node):
         # A single global replacement handles both ends without repeating the operand.
         formats = {"LEADING": "^(?:{0})+", "TRAILING": "(?:{0})+$"}
         fmt = formats.get(node.args.get("position"), "^(?:{0})+|(?:{0})+$")
-        needle = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.expression)])
-        pattern = exp.Anonymous(this="format", expressions=[exp.Literal.string(fmt), needle])
-        value = node.this.transform(rewrite_mysql_for_duckdb)
-        data = exp.Anonymous(this="__sys__.mysql_bytes", expressions=[value.copy()])
-        digits = exp.Anonymous(this="hex", expressions=[data])
-        trimmed = exp.Anonymous(this="regexp_replace",
-                                expressions=[digits, pattern, exp.Literal.string(""), exp.Literal.string("g")])
-        return exp.Anonymous(this="__sys__.mysql_trim_result",
-                             expressions=[exp.Anonymous(this="from_hex", expressions=[trimmed]), value])
+        return exp.Anonymous(this="__sys__.mysql_trim", expressions=[
+            node.this.transform(rewrite_mysql_for_duckdb),
+            node.expression.transform(rewrite_mysql_for_duckdb),
+            exp.Literal.string(fmt),
+        ])
     def _as_text(e):
         if isinstance(e, exp.Cast):
             return e

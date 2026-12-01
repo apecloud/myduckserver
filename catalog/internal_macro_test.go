@@ -46,6 +46,7 @@ func TestMySQLByteFunctionInputs(t *testing.T) {
 		{"SELECT CHAR(255 USING utf8mb4) IS NULL", "true"},
 		{"SELECT CHAR(65, 66 USING latin1)", "AB"},
 		{"SELECT HEX(TRIM(CHAR(0) FROM CHAR(0, 255, 0)))", "FF"},
+		{"SELECT HEX(TRIM(CHAR(255) FROM CHAR(255, 65, 255)))", "41"},
 		{"SELECT TRIM(TRAILING 'é.' FROM 'é.xé.é.')", "é.x"},
 		{"SELECT UNHEX((SELECT '61'))", "a"},
 		{"SELECT HEX(UNHEX(IF(RAND() > 0.5, '41', '42'))) REGEXP '^4[12]$'", "true"},
@@ -62,4 +63,11 @@ func TestMySQLByteFunctionInputs(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+	t.Run("text TRIM validates the binary removal string", func(t *testing.T) {
+		query, err := transpiler.TranslateWithSQLGlot("SELECT HEX(TRIM(CHAR(169) FROM 'abc'))")
+		require.NoError(t, err)
+		var got string
+		err = provider.Storage().QueryRow(query).Scan(&got)
+		require.ErrorContains(t, err, "decode")
+	})
 }
