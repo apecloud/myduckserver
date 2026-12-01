@@ -433,7 +433,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 		// SQLGlot cannot translate MySQL's `TABLE t` into DuckDB's `FROM t` - it produces `"table" AS t` instead.
 		duckSQL = `FROM ` + catalog.ConnectIdentifiersANSI(n.Database().Name(), n.Name())
 	default:
-		duckSQL, err = transpiler.TranslateWithSQLGlot(queryForTranslation(ctx))
+		duckSQL, err = transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
 	}
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
@@ -466,7 +466,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 
 func (b *DuckBuilder) executeDML(ctx *sql.Context, n sql.Node, execer adapter.SQLExecutor, owners ...*stdsql.Conn) (sql.RowIter, error) {
 	// Translate the MySQL query to a DuckDB query
-	duckSQL, err := transpiler.TranslateWithSQLGlot(queryForTranslation(ctx))
+	duckSQL, err := transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
 	}
@@ -602,20 +602,54 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 	return rewritten, nil
 }
 
-// queryForTranslation canonicalizes ANSI-quoted identifiers before SQLGlot
-// reparses the original MySQL query with its default dialect settings.
-func queryForTranslation(ctx *sql.Context) string {
+// queryForTranslation preserves the analyzer's GROUP BY name resolution and
+// canonicalizes ANSI-quoted identifiers for SQLGlot's MySQL dialect.
+func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 	query := ctx.Query()
-	sqlMode := sql.LoadSqlMode(ctx)
-	if !sqlMode.AnsiQuotes() {
+	mode := sql.LoadSqlMode(ctx)
+	var group *plan.GroupBy
+	// Sort, filter and projection nodes can wrap the SELECT's grouping.
+	for node != nil {
+		if group, _ = node.(*plan.GroupBy); group != nil {
+			break
+		}
+		children := node.Children()
+		if _, nested := node.(*plan.SubqueryAlias); nested || len(children) != 1 {
+			break
+		}
+		node = children[0]
+	}
+	if !mode.AnsiQuotes() && group == nil {
 		return query
 	}
 
-	parsed, err := sqlparser.ParseWithOptions(ctx, query, sqlMode.ParserOptions())
+	stmt, err := sqlparser.ParseWithOptions(ctx, query, mode.ParserOptions())
 	if err != nil {
 		return query
 	}
-	return sqlparser.String(parsed)
+	changed := false
+	if sel, ok := stmt.(*sqlparser.Select); ok && group != nil && len(sel.GroupBy) == len(group.GroupByExprs) {
+		for i, term := range sel.GroupBy {
+			col, ok := term.(*sqlparser.ColName)
+			field, sourceColumn := group.GroupByExprs[i].(*expression.GetField)
+			if !ok || !col.Qualifier.IsEmpty() || !sourceColumn || field.Table() == "" || !col.Name.EqualString(field.Name()) {
+				continue
+			}
+			// GROUP BY y prefers an input column named y over a projection
+			// alias of the same name. Alias-only terms remain unqualified.
+			for _, projection := range sel.SelectExprs {
+				if alias, ok := projection.(*sqlparser.AliasedExpr); ok && col.Name.Equal(alias.As) {
+					col.Qualifier.Name = sqlparser.NewTableIdent(field.Table())
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	if changed || mode.AnsiQuotes() {
+		return sqlparser.String(stmt)
+	}
+	return query
 }
 
 // containsVariable inspects if the plan contains a system or user variable.

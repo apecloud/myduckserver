@@ -8,6 +8,7 @@ import (
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/dolthub/go-mysql-server/memory"
 	"github.com/dolthub/go-mysql-server/sql"
+	"github.com/dolthub/go-mysql-server/sql/expression"
 	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/go-mysql-server/sql/rowexec"
 	"github.com/dolthub/go-mysql-server/sql/types"
@@ -61,7 +62,7 @@ func TestQueryForTranslationHonorsAnsiQuotes(t *testing.T) {
 	require.NoError(t, ctx.SetSessionVariable(ctx, "sql_mode", "ANSI_QUOTES"))
 
 	ctx = ctx.WithQuery(`select "data", '"' from auctions order by "ai" desc`)
-	require.Equal(t, "select `data`, '\\\"' from auctions order by ai desc", queryForTranslation(ctx))
+	require.Equal(t, "select `data`, '\\\"' from auctions order by ai desc", queryForTranslation(ctx, nil))
 }
 
 func TestQueryForTranslationLeavesDoubleQuotedStringsWhenAnsiQuotesDisabled(t *testing.T) {
@@ -70,7 +71,19 @@ func TestQueryForTranslationLeavesDoubleQuotedStringsWhenAnsiQuotesDisabled(t *t
 
 	query := `select "data" from auctions order by "ai" desc`
 	ctx = ctx.WithQuery(query)
-	require.Equal(t, query, queryForTranslation(ctx))
+	require.Equal(t, query, queryForTranslation(ctx, nil))
+}
+
+func TestQueryForTranslationBindsGroupingToSourceColumnBeforeAlias(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	field := expression.NewGetFieldWithTable(0, 0, types.Int64, "db", "t", "y", false)
+	group := plan.NewGroupBy(nil, []sql.Expression{field}, nil)
+	query := "SELECT t.x AS y, COUNT(*) FROM t GROUP BY y"
+	ctx = ctx.WithQuery(query)
+	require.Equal(t, "select t.x as y, COUNT(*) from t group by t.y", queryForTranslation(ctx, group))
+
+	group.GroupByExprs[0] = expression.NewAlias(ctx, "y", field)
+	require.Equal(t, query, queryForTranslation(ctx, group))
 }
 
 func TestStartTransactionBindsUnderlyingDuckDBTransactionBeforeGMSStart(t *testing.T) {
