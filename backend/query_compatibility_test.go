@@ -18,8 +18,10 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16), bin BLOB, v VARCHAR(16))")
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b', 'b', '1x'), (2, 'a', 'a', '0x'), (3, 'a', NULL, NULL)")
 
-	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE field_inputs (i INT PRIMARY KEY, b BLOB, n INT)")
-	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO field_inputs VALUES (1, '01', 2), (2, '01', NULL), (3, UNHEX('0931'), NULL)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE u (id INT, b BLOB, n INT)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO u VALUES (1, '01', NULL), (2, '01', 7)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE v (b BLOB)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO v VALUES (UNHEX('0931'))")
 
 	tests := []struct {
 		name, query string
@@ -63,23 +65,29 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 		},
 		{
 			"TRIM binary CHAR input",
-			"SELECT HEX(TRIM('x' FROM CHAR(120, 65, 120))) FROM t WHERE i = 1",
+			"SELECT HEX(TRIM('x' FROM CHAR(i+64))) FROM t WHERE i=1",
 			[]sql.Row{{"41"}},
 		},
 		{
 			"TRIM binary CHAR removal string",
-			"SELECT HEX(TRIM(CHAR(120) FROM 'xAx')) FROM t WHERE i = 1",
+			"SELECT HEX(TRIM(CHAR(i+119) FROM 'xxAxx')) FROM t WHERE i=1",
 			[]sql.Row{{"41"}},
 		},
 		{
 			"FIELD nullable numeric column",
-			"SELECT i, FIELD('1', b, n) FROM field_inputs WHERE i <= 2 ORDER BY i",
+			"SELECT id, FIELD('1', b, n) FROM u ORDER BY id",
 			[]sql.Row{{1, 1}, {2, 1}},
 		},
 		{
 			"FIELD numeric comparison uses raw bytes",
-			"SELECT FIELD(1, b), FIELD(0, b) FROM field_inputs WHERE i = 3",
-			[]sql.Row{{1, 0}},
+			"SELECT HEX(b), FIELD(1,b), FIELD(0,b) FROM v",
+			[]sql.Row{{"0931", 1, 0}},
+		},
+		{
+			"derived UNION ALL with an empty branch",
+			"SELECT d.i FROM (SELECT s AS i, COUNT(*) AS n FROM t GROUP BY i " +
+				"UNION ALL SELECT s, 1 FROM t WHERE i=0) AS d ORDER BY d.i",
+			[]sql.Row{{"a"}, {"a"}, {"b"}},
 		},
 		{
 			"derived UNION ALL group by source columns",
