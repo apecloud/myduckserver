@@ -1399,7 +1399,13 @@ def rewrite_mysql_select(node):
                     if wrapped is not None:
                         return wrapped.copy()
                 return n
-            node.set("order", order.transform(grouped_order))
+            aliases = {e.alias.lower() for e in projections if e.alias}
+            for key in order.expressions:
+                column = key.this.unnest()
+                # A standalone ORDER BY name resolves to its projection alias first.
+                if isinstance(column, exp.Column) and not column.table and column.name.lower() in aliases:
+                    continue
+                key.set("this", key.this.transform(grouped_order))
 
     having = node.args.get("having")
     if having is None:

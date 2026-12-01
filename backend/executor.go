@@ -607,19 +607,7 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 	query := ctx.Query()
 	mode := sql.LoadSqlMode(ctx)
-	var group *plan.GroupBy
-	// Sort, filter and projection nodes can wrap the SELECT's grouping.
-	for node != nil {
-		if group, _ = node.(*plan.GroupBy); group != nil {
-			break
-		}
-		children := node.Children()
-		if _, nested := node.(*plan.SubqueryAlias); nested || len(children) != 1 {
-			break
-		}
-		node = children[0]
-	}
-	if !mode.AnsiQuotes() && group == nil {
+	if !mode.AnsiQuotes() && (node == nil || !strings.Contains(strings.ToLower(query), "group")) {
 		return query
 	}
 
@@ -627,8 +615,34 @@ func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 	if err != nil {
 		return query
 	}
+	sel, ok := stmt.(*sqlparser.Select)
+	qualified := ok && node != nil && qualifyGroupedSelect(sel, node)
+	if qualified || mode.AnsiQuotes() {
+		return sqlparser.String(stmt)
+	}
+	return query
+}
+
+// Match each FROM subquery to the analyzer scope with the same table alias.
+// Inner and outer SELECTs can use the same names for different grouping keys.
+func qualifyGroupedSelect(sel *sqlparser.Select, node sql.Node) bool {
+	var group *plan.GroupBy
+	derived := make(map[string]sql.Node)
+	transform.Inspect(node, func(n sql.Node) bool {
+		switch n := n.(type) {
+		case *plan.SubqueryAlias:
+			derived[strings.ToLower(n.Name())] = n.Child
+			return false
+		case *plan.GroupBy:
+			if group == nil {
+				group = n
+			}
+		}
+		return n != nil
+	})
+
 	changed := false
-	if sel, ok := stmt.(*sqlparser.Select); ok && group != nil && len(sel.GroupBy) == len(group.GroupByExprs) {
+	if group != nil && len(sel.GroupBy) == len(group.GroupByExprs) {
 		for i, term := range sel.GroupBy {
 			col, ok := term.(*sqlparser.ColName)
 			field, sourceColumn := group.GroupByExprs[i].(*expression.GetField)
@@ -646,10 +660,25 @@ func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 			}
 		}
 	}
-	if changed || mode.AnsiQuotes() {
-		return sqlparser.String(stmt)
+	if len(derived) > 0 {
+		sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+			switch t := n.(type) {
+			case *sqlparser.AliasedTableExpr:
+				sub, ok := t.Expr.(*sqlparser.Subquery)
+				child := derived[strings.ToLower(t.As.String())]
+				if ok && child != nil {
+					if inner, ok := sub.Select.(*sqlparser.Select); ok && qualifyGroupedSelect(inner, child) {
+						changed = true
+					}
+				}
+				return false, nil
+			case *sqlparser.Subquery:
+				return false, nil
+			}
+			return true, nil
+		}, sel.From)
 	}
-	return query
+	return changed
 }
 
 // containsVariable inspects if the plan contains a system or user variable.
