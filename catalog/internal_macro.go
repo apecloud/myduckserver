@@ -48,6 +48,17 @@ var InternalMacros = []InternalMacro{
 	},
 	{
 		Schema: SchemaNameSYS,
+		Name:   "mysql_trim_result",
+		Definitions: []MacroDefinition{{
+			Params: []string{"trimmed", "v"},
+			// In the type argument of cast_to_type, v || v binds to BLOB for
+			// two BLOB operands and VARCHAR for other non-NULL scalar types.
+			DDL: `cast_to_type(if(typeof(v) = 'BLOB', cast(trimmed AS VARIANT), cast(decode(trimmed) AS VARIANT)),
+				coalesce(v || v, ''))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
 		Name:   "mysql_char_hex",
 		Definitions: []MacroDefinition{{
 			Params: []string{"n"},

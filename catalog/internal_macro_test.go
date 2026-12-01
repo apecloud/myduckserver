@@ -43,6 +43,8 @@ func TestMySQLByteFunctionInputs(t *testing.T) {
 		{"SELECT CHAR(195, 169 USING utf8mb4)", "é"},
 		{"SELECT CHAR(255 USING utf8mb4) IS NULL", "true"},
 		{"SELECT CHAR(65, 66 USING latin1)", "AB"},
+		{"SELECT HEX(TRIM(CHAR(0) FROM CHAR(0, 255, 0)))", "FF"},
+		{"SELECT TRIM(TRAILING 'é.' FROM 'é.xé.é.')", "é.x"},
 		{"SELECT UNHEX((SELECT '61'))", "a"},
 		{"SELECT HEX(UNHEX(IF(RAND() > 0.5, '41', '42'))) IN ('41', '42')", "true"},
 		{"SELECT HEX(UNHEX(MAX(i))) FROM (SELECT 'f' AS i) t", "0F"},

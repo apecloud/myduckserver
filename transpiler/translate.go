@@ -871,19 +871,19 @@ def rewrite_mysql_for_duckdb(node):
     if isinstance(node, exp.StrPosition) and node.args.get("position"):
         node.set("position", exp.cast(node.args["position"].transform(rewrite_mysql_for_duckdb), "BIGINT"))
     if isinstance(node, exp.Trim) and node.expression is not None:
-        # MySQL trims repetitions of the whole substring. Escape it before
-        # building the prefix/suffix regex so punctuation stays literal.
-        rem = exp.Anonymous(this="regexp_escape", expressions=[node.expression.transform(rewrite_mysql_for_duckdb)])
+        # The needle is hex encoded, so the regex matches whole literal bytes.
+        # A single global replacement handles both ends without repeating the operand.
+        formats = {"LEADING": "^(?:{0})+", "TRAILING": "(?:{0})+$"}
+        fmt = formats.get(node.args.get("position"), "^(?:{0})+|(?:{0})+$")
+        needle = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.expression)])
+        pattern = exp.Anonymous(this="format", expressions=[exp.Literal.string(fmt), needle])
         value = node.this.transform(rewrite_mysql_for_duckdb)
-        direction = node.args.get("position")
-        for side in ("LEADING", "TRAILING"):
-            if direction not in (None, "BOTH", side):
-                continue
-            prefix, suffix = ("^(?:", ")+") if side == "LEADING" else ("(?:", ")+$")
-            pattern = exp.DPipe(this=exp.DPipe(this=exp.Literal.string(prefix), expression=rem.copy()),
-                                expression=exp.Literal.string(suffix))
-            value = exp.Anonymous(this="regexp_replace", expressions=[value, pattern, exp.Literal.string("")])
-        return value
+        data = exp.Anonymous(this="__sys__.mysql_bytes", expressions=[value.copy()])
+        digits = exp.Anonymous(this="hex", expressions=[data])
+        trimmed = exp.Anonymous(this="regexp_replace",
+                                expressions=[digits, pattern, exp.Literal.string(""), exp.Literal.string("g")])
+        return exp.Anonymous(this="__sys__.mysql_trim_result",
+                             expressions=[exp.Anonymous(this="from_hex", expressions=[trimmed]), value])
     def _as_text(e):
         if isinstance(e, exp.Cast):
             return e

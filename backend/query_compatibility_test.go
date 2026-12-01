@@ -62,6 +62,16 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			[]sql.Row{{true, true}, {true, true}, {nil, nil}},
 		},
 		{
+			"TRIM binary CHAR input",
+			"SELECT HEX(TRIM('x' FROM CHAR(120, 65, 120))) FROM t WHERE i = 1",
+			[]sql.Row{{"41"}},
+		},
+		{
+			"TRIM binary CHAR removal string",
+			"SELECT HEX(TRIM(CHAR(120) FROM 'xAx')) FROM t WHERE i = 1",
+			[]sql.Row{{"41"}},
+		},
+		{
 			"FIELD nullable numeric column",
 			"SELECT i, FIELD('1', b, n) FROM field_inputs WHERE i <= 2 ORDER BY i",
 			[]sql.Row{{1, 1}, {2, 1}},
