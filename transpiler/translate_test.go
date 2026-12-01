@@ -709,3 +709,14 @@ func TestTranslateConcurrent(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestSubstringIndexInGroupedQuery(t *testing.T) {
+	q := "SELECT SUBSTRING_INDEX(a.s, 'd', 1) AS part FROM a JOIN b ON SUBSTRING_INDEX(a.s, 'd', 1) = b.s GROUP BY 1 HAVING part = 'secon'"
+	got, err := TranslateWithSQLGlot(q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "SUBSTRING_INDEX") || !strings.Contains(got, "GROUP BY 1 HAVING") {
+		t.Fatalf("grouped expressions were not translated: %s", got)
+	}
+}
