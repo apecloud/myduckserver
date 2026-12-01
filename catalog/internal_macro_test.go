@@ -21,6 +21,8 @@ func TestMySQLFieldCoercions(t *testing.T) {
 		{"SELECT FIELD(0, 'junk', NULL)", 1},
 		{"SELECT FIELD(9007199254740993, 9007199254740992, 9007199254740993)", 2},
 		{"SELECT FIELD(NULL, NULL, 1)", 0},
+		{"SELECT FIELD(1, UNHEX('0B31'))", 1},
+		{"SELECT FIELD(0, UNHEX('0B31'))", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.query, func(t *testing.T) {

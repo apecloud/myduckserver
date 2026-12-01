@@ -82,7 +82,7 @@ var InternalMacros = []InternalMacro{
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},
 			DDL: `coalesce(try_cast(v AS DOUBLE),
-				try_cast(regexp_extract(decode(__sys__.mysql_bytes(v), 'replace'), '^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
+				try_cast(regexp_extract(decode(__sys__.mysql_bytes(v), 'replace'), '^[[:space:]]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
 				if(v IS NULL, NULL, 0))`,
 		}},
 	},
