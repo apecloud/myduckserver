@@ -38,6 +38,16 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 				"JOIN (SELECT s AS k, COUNT(*) AS n FROM t GROUP BY k) AS e ON d.i = e.k ORDER BY d.i",
 			[]sql.Row{{"a", 2}, {"a", 2}, {"b", 1}},
 		},
+		{
+			"TRIM nested input",
+			"SELECT TRIM('x' FROM SUBSTRING_INDEX(CONCAT('xx', s, 'xx,rest'), ',', 1)) FROM t WHERE i = 1",
+			[]sql.Row{{"b"}},
+		},
+		{
+			"TRIM nested removal string",
+			"SELECT TRIM(SUBSTRING_INDEX(CONCAT(s, ',rest'), ',', 1) FROM 'bbabb') FROM t WHERE i = 1",
+			[]sql.Row{{"a"}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

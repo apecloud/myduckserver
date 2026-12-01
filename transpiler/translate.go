@@ -869,8 +869,8 @@ def rewrite_mysql_for_duckdb(node):
     if isinstance(node, exp.Trim) and node.expression is not None:
         # MySQL trims repetitions of the whole substring. Escape it before
         # building the prefix/suffix regex so punctuation stays literal.
-        rem = exp.Anonymous(this="regexp_escape", expressions=[node.expression])
-        value = node.this
+        rem = exp.Anonymous(this="regexp_escape", expressions=[node.expression.transform(rewrite_mysql_for_duckdb)])
+        value = node.this.transform(rewrite_mysql_for_duckdb)
         direction = node.args.get("position")
         for side in ("LEADING", "TRAILING"):
             if direction not in (None, "BOTH", side):
