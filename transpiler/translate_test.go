@@ -48,6 +48,11 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT ANY_VALUE(s), i FROM t GROUP BY i ORDER BY SUBSTRING(ANY_VALUE(s), 1, 1) NULLS FIRST",
 		},
 		{
+			name:     "qualified group column takes precedence over a projection alias",
+			input:    "SELECT t.x AS y, COUNT(*) FROM t GROUP BY t.y",
+			expected: "SELECT ANY_VALUE(t.x) AS y, COUNT(*) FROM t GROUP BY t.y",
+		},
+		{
 			name:     "GROUP BY projection alias",
 			input:    "SELECT COUNT(*), s AS fi FROM t GROUP BY fi",
 			expected: "SELECT COUNT(*), s AS fi FROM t GROUP BY fi",

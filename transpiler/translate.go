@@ -1367,6 +1367,7 @@ def rewrite_mysql_select(node):
 
     terms = group.expressions if group else []
     grouped_names = {g.name.lower() for g in terms if isinstance(g, exp.Column)}
+    group_aliases = {g.name.lower() for g in terms if isinstance(g, exp.Column) and not g.table}
     if group or has_aggregate:
         group_keys = {g.sql(dialect="duckdb").lower() for g in terms}
         wrapped_columns = {}
@@ -1374,7 +1375,7 @@ def rewrite_mysql_select(node):
             inner = projection.unalias()
             if _has_outer_agg(inner) or not _has_outer_column(inner):
                 continue
-            if (str(idx) in group_keys or projection.alias.lower() in grouped_names
+            if (str(idx) in group_keys or projection.alias.lower() in group_aliases
                     or inner.sql(dialect="duckdb").lower() in group_keys):
                 continue
             # DuckDB requires non-grouped columns to be aggregated even when
