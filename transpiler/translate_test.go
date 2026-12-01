@@ -214,9 +214,9 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT OCTET_LENGTH(__SYS__.MYSQL_BYTES('中')) FROM mytable",
 		},
 		{
-			name:     "UNHEX becomes from_hex",
+			name:     "UNHEX decodes only a complete hex string",
 			input:    "SELECT UNHEX(s) FROM mytable",
-			expected: "SELECT TRY(FROM_HEX(CAST(s AS TEXT))) FROM mytable",
+			expected: "SELECT FROM_HEX(LIST_EXTRACT(REGEXP_EXTRACT_ALL(CAST(s AS TEXT), '^[0-9A-Fa-f]*$'), 1)) FROM mytable",
 		},
 		{
 			name:     "MD5 casts integers to text",

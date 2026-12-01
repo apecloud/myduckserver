@@ -56,6 +56,16 @@ var InternalMacros = []InternalMacro{
 	},
 	{
 		Schema: SchemaNameSYS,
+		Name:   "mysql_decode_utf8",
+		Definitions: []MacroDefinition{{
+			Params: []string{"bytes"},
+			// Evaluate the input once. TRY on the element also accepts inputs
+			// produced by a scalar subquery or a volatile expression.
+			DDL: `list_transform([bytes], b -> try(decode(b)))[1]`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
 		Name:   "mysql_number",
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},

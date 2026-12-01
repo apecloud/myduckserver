@@ -858,7 +858,12 @@ def rewrite_mysql_for_duckdb(node):
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "OCTET_LENGTH" and node.expressions:
         return exp.Anonymous(this="octet_length", expressions=[mysql_bytes(node.expressions[0])])
     if isinstance(node, exp.Unhex):
-        return exp.Try(this=exp.Anonymous(this="from_hex", expressions=[exp.cast(node.this, "TEXT")]))
+        # A full match yields one hex string (including the empty string).
+        # A non-match yields an empty list, whose first element is NULL.
+        arg = node.this.transform(rewrite_mysql_for_duckdb)
+        matches = exp.Anonymous(this="regexp_extract_all", expressions=[exp.cast(arg, "TEXT"), exp.Literal.string("^[0-9A-Fa-f]*$")])
+        hex_text = exp.Anonymous(this="list_extract", expressions=[matches, exp.Literal.number(1)])
+        return exp.Anonymous(this="from_hex", expressions=[hex_text])
     if isinstance(node, exp.StrPosition) and node.args.get("position"):
         node.set("position", exp.cast(node.args["position"].transform(rewrite_mysql_for_duckdb), "BIGINT"))
     if isinstance(node, exp.Trim) and node.expression is not None:
@@ -893,10 +898,19 @@ def rewrite_mysql_for_duckdb(node):
         digits = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.this)])
         first = exp.Substring(this=digits, start=exp.Literal.number(1), length=exp.Literal.number(2))
         return exp.cast(exp.DPipe(this=exp.Literal.string("0x0"), expression=first), "BIGINT")
-    if isinstance(node, exp.Chr) and not node.args.get("charset"):
-        words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a.transform(rewrite_mysql_for_duckdb)])
-                 for a in node.expressions]
-        return exp.Anonymous(this="from_hex", expressions=[exp.Anonymous(this="concat", expressions=words)])
+    if isinstance(node, exp.Chr):
+        args = [a.transform(rewrite_mysql_for_duckdb) for a in node.expressions]
+        charset = node.args.get("charset")
+        charset = charset.name.lower() if charset else "binary"
+        if charset in ("binary", "utf8", "utf8mb3", "utf8mb4"):
+            words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a]) for a in args]
+            data = exp.Anonymous(this="from_hex", expressions=[exp.Anonymous(this="concat", expressions=words)])
+            if charset == "binary":
+                return data
+            return exp.Anonymous(this="__sys__.mysql_decode_utf8", expressions=[data])
+        # Preserve the existing character conversion for other USING charsets.
+        chrs = [exp.Anonymous(this="chr", expressions=[exp.cast(a, "INT")]) for a in args]
+        return exp.Anonymous(this="concat", expressions=chrs)
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY":
         return exp.Anonymous(this="mysql_json_pretty", expressions=[exp.cast(node.expressions[0], "TEXT")])
     # MySQL JSON_LENGTH counts array entries, object members, and scalars as one.

@@ -32,3 +32,30 @@ func TestMySQLFieldCoercions(t *testing.T) {
 		})
 	}
 }
+
+func TestMySQLByteFunctionInputs(t *testing.T) {
+	provider, err := NewDBProvider("", t.TempDir(), "memory")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, provider.Close()) })
+
+	cases := []struct{ query, want string }{
+		{"SELECT CHAR(i, 66 USING utf8mb4) FROM (SELECT 65 AS i) t", "AB"},
+		{"SELECT CHAR(195, 169 USING utf8mb4)", "é"},
+		{"SELECT CHAR(255 USING utf8mb4) IS NULL", "true"},
+		{"SELECT CHAR(65, 66 USING latin1)", "AB"},
+		{"SELECT UNHEX((SELECT '61'))", "a"},
+		{"SELECT HEX(UNHEX(IF(RAND() > 0.5, '41', '42'))) IN ('41', '42')", "true"},
+		{"SELECT HEX(UNHEX(MAX(i))) FROM (SELECT 'f' AS i) t", "0F"},
+		{"SELECT UNHEX('')", ""},
+		{"SELECT UNHEX('ab ') IS NULL", "true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.query, func(t *testing.T) {
+			query, err := transpiler.TranslateWithSQLGlot(tc.query)
+			require.NoError(t, err)
+			var got string
+			require.NoError(t, provider.Storage().QueryRow(query).Scan(&got))
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
