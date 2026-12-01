@@ -1359,6 +1359,13 @@ def rewrite_mysql_for_duckdb(node):
 def rewrite_mysql_select(node):
     group = node.args.get("group")
     order = node.args.get("order")
+    if order:
+        # MySQL ignores constant sort keys. Preserve integers as column ordinals.
+        order.set("expressions", [key for key in order.expressions
+                                  if not (isinstance(key.this, exp.Literal) and not key.this.is_int)])
+        if not order.expressions:
+            node.set("order", None)
+            order = None
     projections = node.expressions
     has_aggregate = any(_has_outer_agg(e) for e in projections)
     if order and not group and has_aggregate:

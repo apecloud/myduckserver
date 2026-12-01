@@ -48,6 +48,16 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT ANY_VALUE(s), i FROM t GROUP BY i ORDER BY SUBSTRING(ANY_VALUE(s), 1, 1) NULLS FIRST",
 		},
 		{
+			name:     "ORDER BY MySQL quoted string is a constant",
+			input:    `SELECT "data" FROM t ORDER BY "ai" DESC`,
+			expected: "SELECT 'data' FROM t",
+		},
+		{
+			name:     "ORDER BY with a constant retains columns and ordinals",
+			input:    "SELECT i FROM t ORDER BY 'constant', i DESC, 1",
+			expected: "SELECT i FROM t ORDER BY i DESC, 1 NULLS FIRST",
+		},
+		{
 			name:     "qualified group column takes precedence over a projection alias",
 			input:    "SELECT t.x AS y, COUNT(*) FROM t GROUP BY t.y",
 			expected: "SELECT ANY_VALUE(t.x) AS y, COUNT(*) FROM t GROUP BY t.y",
