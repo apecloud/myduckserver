@@ -16,7 +16,9 @@ package binlogreplication
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -341,6 +343,9 @@ func (d *myBinlogReplicaController) SetReplicationSourceOptions(ctx *sql.Context
 
 // SetReplicationFilterOptions implements the BinlogReplicaController interface.
 func (d *myBinlogReplicaController) SetReplicationFilterOptions(_ *sql.Context, options []binlogreplication.ReplicationOption) error {
+	d.operationMutex.Lock()
+	defer d.operationMutex.Unlock()
+	next := d.filters.snapshot()
 	for _, option := range options {
 		switch strings.ToUpper(option.Name) {
 		case "REPLICATE_DO_DB":
@@ -348,19 +353,19 @@ func (d *myBinlogReplicaController) SetReplicationFilterOptions(_ *sql.Context, 
 			if err != nil {
 				return err
 			}
-			d.filters.setDoDatabases(value)
+			next.doDatabases = databaseFilterSet(value)
 		case "REPLICATE_IGNORE_DB":
 			value, err := getOptionValueAsDatabaseNames(option)
 			if err != nil {
 				return err
 			}
-			d.filters.setIgnoreDatabases(value)
+			next.ignoreDatabases = databaseFilterSet(value)
 		case "REPLICATE_DO_TABLE":
 			value, err := getOptionValueAsTableNames(option)
 			if err != nil {
 				return err
 			}
-			err = d.filters.setDoTables(value)
+			next.doTables, err = tableFilterSet(value)
 			if err != nil {
 				return err
 			}
@@ -369,7 +374,7 @@ func (d *myBinlogReplicaController) SetReplicationFilterOptions(_ *sql.Context, 
 			if err != nil {
 				return err
 			}
-			err = d.filters.setIgnoreTables(value)
+			next.ignoreTables, err = tableFilterSet(value)
 			if err != nil {
 				return err
 			}
@@ -378,12 +383,12 @@ func (d *myBinlogReplicaController) SetReplicationFilterOptions(_ *sql.Context, 
 		}
 	}
 
-	// TODO: Consider persisting filter settings. MySQL doesn't actually do this... unlike CHANGE REPLICATION SOURCE,
-	//       CHANGE REPLICATION FILTER requires users to re-apply the filter options every time a server is restarted,
-	//       or to pass them to mysqld on the command line or in configuration. Since we don't want to force users
-	//       to specify these on the command line, we should consider diverging from MySQL behavior here slightly and
-	//       persisting the filter configuration options if customers want this.
-
+	// Unlike MySQL, MyDuck has no startup filter options. Persist the rules
+	// before publishing them so automatic restart cannot replay excluded rows.
+	if err := saveReplicaFilters(d.engine, next); err != nil {
+		return err
+	}
+	d.filters.replace(next)
 	return nil
 }
 
@@ -399,6 +404,10 @@ func (d *myBinlogReplicaController) GetReplicaStatus(ctx *sql.Context) (*binlogr
 	defer d.statusMutex.Unlock()
 	var copy = d.status
 
+	rules := d.filters.snapshot()
+	copy.ReplicateDoTables = convertFilterMapToStringSlice(rules.doTables)
+	copy.ReplicateIgnoreTables = convertFilterMapToStringSlice(rules.ignoreTables)
+
 	if replicaSourceInfo == nil {
 		return &copy, nil
 	}
@@ -409,10 +418,6 @@ func (d *myBinlogReplicaController) GetReplicaStatus(ctx *sql.Context) (*binlogr
 	copy.SourceServerUuid = replicaSourceInfo.Uuid
 	copy.ConnectRetry = replicaSourceInfo.ConnectRetryInterval
 	copy.SourceRetryCount = replicaSourceInfo.ConnectRetryCount
-	// copy.ReplicateDoDBs = d.filters.getDoDatabases()
-	// copy.ReplicateIgnoreDBs = d.filters.getIgnoreDatabases()
-	copy.ReplicateDoTables = d.filters.getDoTables()
-	copy.ReplicateIgnoreTables = d.filters.getIgnoreTables()
 
 	position := d.applier.currentPosition
 	if position.IsZero() {
@@ -457,7 +462,10 @@ func (d *myBinlogReplicaController) ResetReplica(ctx *sql.Context, resetAll bool
 			return err
 		}
 
-		d.filters = newFilterConfiguration()
+		if err := os.Remove(replicaFiltersPath(d.engine)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		d.filters.replace(filterMaps{})
 	}
 
 	return nil
@@ -516,6 +524,11 @@ func (d *myBinlogReplicaController) setSourceServerID(serverID uint32) {
 // shutdown, then this method will not start replication. This method should only be called during
 // the server startup process and should not be invoked after that.
 func (d *myBinlogReplicaController) AutoStart(_ context.Context) error {
+	rules, err := loadReplicaFilters(d.engine)
+	if err != nil {
+		return err
+	}
+	d.filters.replace(rules)
 	runningState, err := loadReplicationRunningState(d.ctx, d.engine)
 	if err != nil {
 		logrus.Errorf("Unable to load replication running state: %s", err.Error())
@@ -574,6 +587,9 @@ func getOptionValueAsDatabaseNames(option binlogreplication.ReplicationOption) (
 		list := ov.GetValueAsTableList()
 		names := make([]string, len(list))
 		for i, t := range list {
+			if t.Name() == "" {
+				return nil, fmt.Errorf("empty database name in %s", option.Name)
+			}
 			names[i] = t.Name()
 		}
 		return names, nil
@@ -581,14 +597,4 @@ func getOptionValueAsDatabaseNames(option binlogreplication.ReplicationOption) (
 
 	return nil, fmt.Errorf("unsupported value type for option %q; found %T, "+
 		"but expected a list of databases", option.Name, option.Value.GetValue())
-}
-
-func verifyAllTablesAreQualified(urts []sql.UnresolvedTable) error {
-	for _, urt := range urts {
-		if urt.Database().Name() == "" {
-			return fmt.Errorf("no database specified for table '%s'; "+
-				"all filter table names must be qualified with a database name", urt.Name())
-		}
-	}
-	return nil
 }

@@ -16,6 +16,7 @@ package binlogreplication
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,141 +26,69 @@ import (
 
 // filterConfiguration defines the binlog filtering rules applied on the replica.
 type filterConfiguration struct {
+	mu sync.Mutex
+	filterMaps
+}
+
+// Published maps are immutable. A pending update can share the unchanged lists.
+type filterMaps struct {
 	// doDatabases holds a map of database names that SHOULD be replicated.
 	doDatabases map[string]struct{}
 	// ignoreDatabases holds a map of database names that should NOT be replicated.
 	ignoreDatabases map[string]struct{}
 	// doTables holds a map of database name to map of table names, indicating tables that SHOULD be replicated.
-	doTables map[string]map[string]struct{}
+	doTables tableFilterMap
 	// ignoreTables holds a map of database name to map of table names, indicating tables that should NOT be replicated.
-	ignoreTables map[string]map[string]struct{}
-	// mu guards against concurrent access to the filter configuration data.
-	mu *sync.Mutex
+	ignoreTables tableFilterMap
 }
 
 // newFilterConfiguration creates a new filterConfiguration instance and initializes members.
 func newFilterConfiguration() *filterConfiguration {
-	return &filterConfiguration{
-		doDatabases:     make(map[string]struct{}),
-		ignoreDatabases: make(map[string]struct{}),
-		doTables:        make(map[string]map[string]struct{}),
-		ignoreTables:    make(map[string]map[string]struct{}),
-		mu:              &sync.Mutex{},
-	}
+	return &filterConfiguration{}
 }
 
-// setDoDatabases sets the databases that are allowed to replicate. If any DoDatabases were previously configured,
-// they are cleared out before the new databases are set.
-func (fc *filterConfiguration) setDoDatabases(databases []string) {
+func (fc *filterConfiguration) snapshot() filterMaps {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
+	return fc.filterMaps
+}
 
-	// Setting new replication filters clears out any existing filters
-	fc.doDatabases = make(map[string]struct{})
+func (fc *filterConfiguration) replace(rules filterMaps) {
+	fc.mu.Lock()
+	defer fc.mu.Unlock()
+	fc.filterMaps = rules
+}
 
+func databaseFilterSet(databases []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(databases))
 	for _, db := range databases {
-		fc.doDatabases[strings.ToLower(db)] = struct{}{}
+		set[strings.ToLower(db)] = struct{}{}
 	}
+	return set
 }
 
-// setIgnoreDatabases sets the databases that are NOT allowed to replicate. If any IgnoreDatabases were previously configured,
-// they are cleared out before the new databases are set.
-func (fc *filterConfiguration) setIgnoreDatabases(databases []string) {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
+type tableFilterMap map[string]map[string]struct{}
 
-	// Setting new replication filters clears out any existing filters
-	fc.ignoreDatabases = make(map[string]struct{})
-
-	for _, db := range databases {
-		fc.ignoreDatabases[strings.ToLower(db)] = struct{}{}
+func (tables tableFilterMap) add(db, table string) {
+	if tables[db] == nil {
+		tables[db] = make(map[string]struct{})
 	}
+	tables[db][table] = struct{}{}
 }
 
-// setDoTables sets the tables that are allowed to replicate and returns an error if any problems were
-// encountered, such as unqualified tables being specified in |urts|. If any DoTables were previously configured,
-// they are cleared out before the new tables are set as the value of DoTables.
-func (fc *filterConfiguration) setDoTables(urts []sql.UnresolvedTable) error {
-	err := verifyAllTablesAreQualified(urts)
-	if err != nil {
-		return err
-	}
-
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-
-	// Setting new replication filters clears out any existing filters
-	fc.doTables = make(map[string]map[string]struct{})
-
-	for _, urt := range urts {
-		table := strings.ToLower(urt.Name())
-		db := strings.ToLower(urt.Database().Name())
-		if fc.doTables[db] == nil {
-			fc.doTables[db] = make(map[string]struct{})
+func tableFilterSet(tables []sql.UnresolvedTable) (tableFilterMap, error) {
+	set := make(tableFilterMap)
+	for _, table := range tables {
+		db := table.Database().Name()
+		if db == "" {
+			return nil, fmt.Errorf("no database specified for table '%s'; all filter table names must be qualified with a database name", table.Name())
 		}
-		tableMap := fc.doTables[db]
-		tableMap[table] = struct{}{}
-	}
-	return nil
-}
-
-// setIgnoreTables sets the tables that are NOT allowed to replicate and returns an error if any problems were
-// encountered, such as unqualified tables being specified in |urts|. If any IgnoreTables were previously configured,
-// they are cleared out before the new tables are set as the value of IgnoreTables.
-func (fc *filterConfiguration) setIgnoreTables(urts []sql.UnresolvedTable) error {
-	err := verifyAllTablesAreQualified(urts)
-	if err != nil {
-		return err
-	}
-
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-
-	// Setting new replication filters clears out any existing filters
-	fc.ignoreTables = make(map[string]map[string]struct{})
-
-	for _, urt := range urts {
-		table := strings.ToLower(urt.Name())
-		db := strings.ToLower(urt.Database().Name())
-		if fc.ignoreTables[db] == nil {
-			fc.ignoreTables[db] = make(map[string]struct{})
+		if strings.Contains(db, ".") || table.Name() == "" {
+			return nil, fmt.Errorf("invalid qualified filter table %q.%q", db, table.Name())
 		}
-		tableMap := fc.ignoreTables[db]
-		tableMap[table] = struct{}{}
+		set.add(strings.ToLower(db), strings.ToLower(table.Name()))
 	}
-	return nil
-}
-
-// getDoDatabases returns a slice of database names that are configured to be replicated.
-func (fc *filterConfiguration) getDoDatabases() []string {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-
-	if len(fc.doDatabases) == 0 {
-		return nil
-	}
-
-	databases := make([]string, 0, len(fc.doDatabases))
-	for db := range fc.doDatabases {
-		databases = append(databases, db)
-	}
-	return databases
-}
-
-// getIgnoreDatabases returns a slice of database names that are configured to be filtered out of replication.
-func (fc *filterConfiguration) getIgnoreDatabases() []string {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-
-	if len(fc.ignoreDatabases) == 0 {
-		return nil
-	}
-
-	databases := make([]string, 0, len(fc.ignoreDatabases))
-	for db := range fc.ignoreDatabases {
-		databases = append(databases, db)
-	}
-	return databases
+	return set, nil
 }
 
 // isTableFilteredOut returns true if the table identified by |tableMap| has been filtered out on this replica and
@@ -216,34 +145,17 @@ func (fc *filterConfiguration) isTableFilteredOut(ctx *sql.Context, tableMap *my
 	return false
 }
 
-// getDoTables returns a slice of qualified table names that are configured to be replicated.
-func (fc *filterConfiguration) getDoTables() []string {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	return convertFilterMapToStringSlice(fc.doTables)
-}
-
-// getIgnoreTables returns a slice of qualified table names that are configured to be filtered out of replication.
-func (fc *filterConfiguration) getIgnoreTables() []string {
-	fc.mu.Lock()
-	defer fc.mu.Unlock()
-	return convertFilterMapToStringSlice(fc.ignoreTables)
-}
-
 // convertFilterMapToStringSlice converts the specified |filterMap| into a string slice, by iterating over every
 // key in the top level map, which stores a database name, and for each of those keys, iterating over every key
 // in the inner map, which stores a table name. Each table name is qualified with the matching database name and the
 // results are returned as a slice of qualified table names.
-func convertFilterMapToStringSlice(filterMap map[string]map[string]struct{}) []string {
-	if filterMap == nil {
-		return nil
-	}
-
+func convertFilterMapToStringSlice(filterMap tableFilterMap) []string {
 	tableNames := make([]string, 0, len(filterMap))
 	for dbName, tableMap := range filterMap {
 		for tableName := range tableMap {
 			tableNames = append(tableNames, fmt.Sprintf("%s.%s", dbName, tableName))
 		}
 	}
+	slices.Sort(tableNames)
 	return tableNames
 }
