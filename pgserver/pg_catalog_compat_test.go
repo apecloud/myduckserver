@@ -2,6 +2,7 @@ package pgserver
 
 import (
 	"context"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -386,6 +387,74 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 			require.Equal(t, pretty, plain)
 		}
 	})
+	t.Run("grafana", func(t *testing.T) {
+		// Captured from the Grafana PostgreSQL datasource v13.0.7 (2dce5aa2).
+		show, err := os.ReadFile("testdata/grafana/showTables.sql")
+		require.NoError(t, err)
+		schema, err := os.ReadFile("testdata/grafana/getSchema.sql")
+		require.NoError(t, err)
+		for _, ddl := range []string{
+			`CREATE SCHEMA postgres`, `CREATE TABLE postgres.user_table (id INTEGER)`,
+			`CREATE SCHEMA "Case.Schema"`, `CREATE TABLE "Case.Schema"."Mixed.Table" ("Mixed.Col" INTEGER)`,
+		} {
+			_, err = seed.Exec(ctx, ddl)
+			require.NoError(t, err)
+		}
+		for _, mode := range []string{"simple_protocol", "cache_statement"} {
+			t.Run(mode, func(t *testing.T) {
+				conn, err := pgx.Connect(ctx, dsn+"?default_query_exec_mode="+mode)
+				require.NoError(t, err)
+				defer conn.Close(ctx)
+				for _, query := range []string{
+					`SELECT x FROM (VALUES (1)) AS parse_ident('x')`,
+					`SELECT x FROM (VALUES (1)) parse_ident('x')`,
+				} {
+					var x int
+					require.NoError(t, conn.QueryRow(ctx, query).Scan(&x), query)
+					require.Equal(t, 1, x, query)
+				}
+
+				showTables := func() []string {
+					rows, err := conn.Query(ctx, string(show))
+					require.NoError(t, err)
+					names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+					require.NoError(t, err)
+					return names
+				}
+				type column struct{ Name, Type string }
+				getSchema := func(table string) []column {
+					query := strings.ReplaceAll(string(schema), "'mydu4_account'", "'"+sqlStringLiteral(table)+"'")
+					rows, err := conn.Query(ctx, query)
+					require.NoError(t, err)
+					cols, err := pgx.CollectRows(rows, pgx.RowToStructByPos[column])
+					require.NoError(t, err)
+					return cols
+				}
+				names := showTables()
+				require.Contains(t, names, "mydu4_account")
+				require.Contains(t, names, "mydu4_entry")
+				require.Contains(t, names, "user_table") // "$user" expands to postgres.
+				require.Contains(t, names, `"Case.Schema"."Mixed.Table"`)
+				require.ElementsMatch(t, []column{{"id", "INTEGER"}, {"label", "VARCHAR"}, {"active", "BOOLEAN"}}, getSchema("mydu4_account"))
+				entry := []column{{"account_id", "INTEGER"}, {"entry_no", "BIGINT"}, {"amount", "DECIMAL(12,2)"}, {"booked", "DATE"}, {"created_at", "TIMESTAMP"}}
+				require.ElementsMatch(t, entry, getSchema("public.mydu4_entry"))
+				// PostgreSQL 16 also compares the quoted spelling to the parsed, unquoted component.
+				require.Empty(t, getSchema(`"Case.Schema"."Mixed.Table"`))
+
+				_, err = conn.Exec(ctx, `SET search_path TO ' "Case.Schema" '`)
+				require.NoError(t, err)
+				names = showTables() // Reuse the cached statement after SET.
+				require.Contains(t, names, "public.mydu4_account")
+				require.NotContains(t, names, "mydu4_account")
+				require.Contains(t, names, "postgres.user_table")
+				require.Contains(t, names, `"Mixed.Table"`)
+				require.Empty(t, getSchema("mydu4_account"))
+				require.ElementsMatch(t, entry, getSchema("public.mydu4_entry"))
+				require.Equal(t, []column{{`"Mixed.Col"`, "INTEGER"}}, getSchema(`"Mixed.Table"`))
+			})
+		}
+	})
+
 }
 
 // Captured pgJDBC getPrimaryKeys query, with whitespace normalized.

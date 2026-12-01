@@ -257,6 +257,32 @@ var selectionConversions = []SelectionConversion{
 	},
 }
 
+// Preserve the pre-conversion SQL only for prepared statements that depend on
+// the session path. The metadata probe and execution use the same row types.
+func (h *ConnectionHandler) convertPGSelect(stmt *ConvertedStatement, prepare bool) error {
+	var path func() ([]string, error)
+	if !prepare {
+		path = h.grafanaSearchPath
+	}
+	query, needsPath, err := rewriteGrafanaSelect(stmt.String, path)
+	if err != nil {
+		return err
+	}
+	if prepare && needsPath {
+		stmt.grafanaTemplate = stmt.String
+	}
+	stmt.String = ConvertToSys(query)
+	return nil
+}
+
+func (h *ConnectionHandler) grafanaSearchPath() ([]string, error) {
+	ctx, err := h.duckHandler.NewContext(mycontext.WithFrontendQuery(context.Background()), h.mysqlConn, "")
+	if err != nil {
+		return nil, err
+	}
+	return SearchPath(ctx)
+}
+
 // The key is the statement tag of the query.
 var inPlaceHandlers = map[string]InPlaceHandler{
 	"SELECT": {
@@ -277,8 +303,7 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 					}
 				}
 			}
-			query.String = ConvertToSys(query.String)
-			return false, nil
+			return false, h.convertPGSelect(query, true)
 		},
 		Handler: func(h *ConnectionHandler, query ConvertedStatement) (bool, error) {
 			// This is for simple query
@@ -294,12 +319,10 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 					converted = true
 				}
 			}
-			catalogSQL := ConvertToSys(convertedStatement.String)
-			if catalogSQL != convertedStatement.String {
-				converted = true
-				convertedStatement.String = catalogSQL
+			if err := h.convertPGSelect(&convertedStatement, false); err != nil {
+				return true, err
 			}
-			if converted {
+			if converted || convertedStatement.String != query.String {
 				return true, h.run(convertedStatement)
 			}
 			return false, nil
