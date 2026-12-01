@@ -18,6 +18,16 @@ func TestTranslate(t *testing.T) {
 	}{
 
 		{
+			name:     "XOR coerces the operand before NOT",
+			input:    "SELECT v XOR NOT v FROM t",
+			expected: "SELECT __SYS__.MYSQL_TRUTH(v) <> NOT (__SYS__.MYSQL_TRUTH(v)) FROM t",
+		},
+		{
+			name:     "NOT LIKE keeps negation",
+			input:    "SELECT s FROM t WHERE s NOT LIKE '%d row'",
+			expected: "SELECT s FROM t WHERE s NOT LIKE '%d row'",
+		},
+		{
 			name:     "date string and day count",
 			input:    "SELECT SUBDATE('2020-01-01',1)",
 			expected: "SELECT TRY_CAST('2020-01-01' AS DATE) - INTERVAL 1 DAY",
@@ -75,12 +85,12 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "XOR expands to DuckDB boolean form",
 			input:    "SELECT i FROM t WHERE i XOR i",
-			expected: "SELECT i FROM t WHERE ((i) AND NOT (i)) OR (NOT (i) AND (i))",
+			expected: "SELECT i FROM t WHERE __SYS__.MYSQL_TRUTH(i) <> __SYS__.MYSQL_TRUTH(i)",
 		},
 		{
 			name:     "nested XOR does not emit XOR keyword",
 			input:    "SELECT i XOR i XOR i FROM t",
-			expected: "SELECT (((i AND (NOT i)) OR ((NOT i) AND i)) AND NOT (i)) OR (NOT ((i AND (NOT i)) OR ((NOT i) AND i)) AND (i)) FROM t",
+			expected: "SELECT __SYS__.MYSQL_TRUTH(__SYS__.MYSQL_TRUTH(i) <> __SYS__.MYSQL_TRUTH(i)) <> __SYS__.MYSQL_TRUTH(i) FROM t",
 		},
 		{
 			name:     "parenthesized JOIN without ON becomes CROSS JOIN",

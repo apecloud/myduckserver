@@ -589,14 +589,13 @@ def rewrite_mysql_for_duckdb(node):
             new_exprs.append(e.transform(rewrite_mysql_for_duckdb) if e is not None else e)
         rewritten_update.set("expressions", new_exprs)
         return rewritten_update
-    # Nested MySQL XOR is left as the XOR keyword, which DuckDB rejects.
-    # Expand to the equivalent boolean form before generating DuckDB SQL.
     if isinstance(node, exp.Xor):
-        left, right = node.this, node.expression
-        return exp.or_(
-            exp.and_(exp.paren(left), exp.Not(this=exp.paren(right))),
-            exp.and_(exp.Not(this=exp.paren(left)), exp.paren(right)),
-        )
+        # Boolean inequality is XOR, including its NULL propagation.
+        def truth(e):
+            if isinstance(e, exp.Not):
+                return exp.Not(this=exp.paren(truth(e.this)))
+            return exp.Anonymous(this="__sys__.mysql_truth", expressions=[e.transform(rewrite_mysql_for_duckdb)])
+        return exp.NEQ(this=truth(node.this), expression=truth(node.expression))
     # DuckDB has no AUTO_INCREMENT; map it to IDENTITY.
     if isinstance(node, exp.ColumnDef):
         constraints = list(node.args.get("constraints") or [])
@@ -1338,7 +1337,7 @@ def rewrite_mysql_for_duckdb(node):
         core = pat.this if isinstance(pat, exp.Paren) else pat
         if not (isinstance(core, exp.Literal) and core.is_string):
             pat = exp.Cast(this=pat, to=exp.DataType.build("TEXT"))
-        return exp.Like(this=this, expression=pat)
+        return exp.Like(this=this, expression=pat, negate=node.args.get("negate"))
     # MySQL TRUE/FALSE are 1/0 in bitwise operators. DuckDB rejects BOOLEAN | INTEGER.
     def _bool_to_int(e):
         if isinstance(e, exp.Boolean):

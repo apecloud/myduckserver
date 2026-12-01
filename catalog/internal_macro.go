@@ -38,6 +38,16 @@ func (v *InternalMacro) LogicalName() string {
 
 var InternalMacros = []InternalMacro{
 	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_truth",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v"},
+			DDL: `coalesce(try_cast(v AS DOUBLE),
+				try_cast(regexp_extract(cast(v AS VARCHAR), '^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
+				if(v IS NULL, NULL, 0)) <> 0`,
+		}},
+	},
+	{
 		Schema:       "information_schema",
 		Name:         "_pg_expandarray",
 		IsTableMacro: true,
