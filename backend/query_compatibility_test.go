@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/apecloud/myduckserver/harness"
+	"github.com/apecloud/myduckserver/transpiler"
 	"github.com/dolthub/go-mysql-server/enginetest"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/stretchr/testify/require"
@@ -94,6 +95,16 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			[]sql.Row{{1, 0}, {2, 1}},
 		},
 		{
+			"FIELD grouped by position",
+			"SELECT FIELD(id + 1, (SELECT 2)) AS pos FROM u GROUP BY 1 ORDER BY pos",
+			[]sql.Row{{0}, {1}},
+		},
+		{
+			"FIELD correlated lookup in a scalar subquery",
+			"SELECT p.id, (SELECT FIELD(p.id, (SELECT 2))) FROM u AS p ORDER BY p.id",
+			[]sql.Row{{1, 0}, {2, 1}},
+		},
+		{
 			"derived UNION ALL with an empty branch",
 			"SELECT d.i FROM (SELECT s AS i, COUNT(*) AS n FROM t GROUP BY i " +
 				"UNION ALL SELECT s, 1 FROM t WHERE i=0) AS d ORDER BY d.i",
@@ -112,4 +123,19 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			enginetest.TestQueryWithContext(t, ctx, e, h, tc.query, tc.want, nil, nil, nil)
 		})
 	}
+	t.Run("FIELD volatile lookup in a correlated SELECT without FROM", func(t *testing.T) {
+		db := h.Provider().Storage()
+		_, err := db.Exec("CREATE SEQUENCE field_lookup_seq")
+		require.NoError(t, err)
+		query, err := transpiler.TranslateWithSQLGlot(
+			"SELECT (SELECT FIELD(NEXTVAL('field_lookup_seq'), (SELECT 2)) WHERE p.id > 0) AS pos " +
+				"FROM (SELECT 1 AS id UNION ALL SELECT 2) AS p")
+		require.NoError(t, err)
+
+		var misses, matches, calls int
+		err = db.QueryRow("SELECT countif(pos = 0), countif(pos = 1) FROM ("+query+") AS results").Scan(&misses, &matches)
+		require.NoError(t, err)
+		require.NoError(t, db.QueryRow("SELECT currval('field_lookup_seq')").Scan(&calls))
+		require.Equal(t, [3]int{1, 1, 2}, [3]int{misses, matches, calls}, "misses, matches, sequence calls")
+	})
 }
