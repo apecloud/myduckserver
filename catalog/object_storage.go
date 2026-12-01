@@ -22,7 +22,7 @@ type objectColumnDefinition struct {
 	defaultValue string
 }
 
-func (d *Database) createObjectTable(ctx *sql.Context, name string, schema sql.PrimaryKeySchema, _ sql.CollationID, comment string, storage TableStorageSelection) error {
+func (d *Database) createObjectTable(ctx *sql.Context, name string, schema sql.PrimaryKeySchema, collation sql.CollationID, comment string, storage TableStorageSelection) error {
 	if d.provider == nil || d.provider.duckLake == nil {
 		return fmt.Errorf("%w: DuckLake service configuration is disabled", ErrInvalidTableStorage)
 	}
@@ -60,7 +60,7 @@ func (d *Database) createObjectTable(ctx *sql.Context, name string, schema sql.P
 	// fails, remove the just-created lake relation so no unregistered files are
 	// left behind. Lake DDL uses a dedicated connection because DuckDB allows
 	// one transaction to write only one attached database.
-	if err := d.createLocalTableWithExecutor(ctx, name, schema, sql.Collation_Default, comment, storage, false, execer); err != nil {
+	if err := d.createLocalTableWithExecutor(ctx, name, schema, collation, comment, storage, false, execer); err != nil {
 		d.dropLakeRelation(lakeCtx, lakeConn, ctx, physical)
 		return err
 	}

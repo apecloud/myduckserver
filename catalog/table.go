@@ -25,9 +25,11 @@ type Table struct {
 
 	// Whether the table has a physical primary key.
 	hasPrimaryKey bool
+	temporary     bool
 }
 
 type ExtraTableInfo struct {
+	Collation  sql.CollationID `json:"collation,omitempty"`
 	PkOrdinals []int
 	Replicated bool
 	Sequence   string
@@ -36,6 +38,8 @@ type ExtraTableInfo struct {
 	// treated as local for metadata written before table-level storage
 	// selection existed; newly-created tables always write the explicit value.
 	Storage TableStorageKind `json:"storage,omitempty"`
+	// DuckDB stores temporary tables in temp.main, regardless of their MySQL database.
+	TemporaryDatabase string `json:"temporary_database,omitempty"`
 }
 
 // StorageKind returns the effective storage class for this metadata. Missing
@@ -80,6 +84,7 @@ var _ sql.DeletableTable = (*Table)(nil)
 var _ sql.TruncateableTable = (*Table)(nil)
 var _ sql.ReplaceableTable = (*Table)(nil)
 var _ sql.CommentedTable = (*Table)(nil)
+var _ sql.CollationAlterableTable = (*Table)(nil)
 var _ sql.CommentAlterableTable = (*Table)(nil)
 var _ sql.AutoIncrementTable = (*Table)(nil)
 var _ sql.CheckTable = (*Table)(nil)
@@ -103,20 +108,21 @@ func (t *Table) withComment(comment *Comment[ExtraTableInfo]) *Table {
 	return t
 }
 
-func (t *Table) withSchema(ctx *sql.Context) error {
-	schema, err := getPKSchema(ctx, t.db.catalog, t.db.name, t.name)
-	if err != nil {
-		return err
+// metadataSchema identifies the DuckDB relation selected by catalog lookup.
+func (t *Table) metadataSchema() (string, string) {
+	if t.temporary {
+		return "temp", "main"
 	}
-	return t.applySchema(schema)
+	return t.db.catalog, t.db.name
 }
 
-func (t *Table) withSchemaWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor) error {
-	schema, err := getPKSchemaWithExecutor(ctx, execer, t.db.catalog, t.db.name, t.name)
+func (t *Table) withSchema(ctx *sql.Context) error {
+	execer, _, _, release, err := adapter.GetCatalogExecutionSnapshotWithLease(ctx)
 	if err != nil {
 		return err
 	}
-	return t.applySchema(schema)
+	defer release()
+	return t.withSchemaWithExecutor(ctx, execer)
 }
 
 func (t *Table) applySchema(schema sql.PrimaryKeySchema) error {
@@ -149,7 +155,27 @@ func (t *Table) HasPrimaryKey() bool {
 
 // Collation implements sql.Table.
 func (t *Table) Collation() sql.CollationID {
-	return sql.Collation_Default
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.comment == nil || t.comment.Meta.Collation == sql.Collation_Unspecified {
+		return sql.Collation_Default
+	}
+	return t.comment.Meta.Collation
+}
+
+// ModifyDefaultCollation changes the default for new columns. Existing columns
+// retain their individual collations in their column metadata.
+func (t *Table) ModifyDefaultCollation(ctx *sql.Context, collation sql.CollationID) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.updateExtraTableInfo(ctx, func(info *ExtraTableInfo) {
+		info.Collation = collation
+	})
+}
+
+// CONVERT TO CHARACTER SET also requires converting existing columns.
+func (t *Table) ModifyStoredCollation(*sql.Context, sql.CollationID) error {
+	return sql.ErrAlterTableCollationNotSupported.New(t.name)
 }
 
 // Name implements sql.Table.
@@ -225,21 +251,13 @@ func (t *Table) DataLength(ctx *sql.Context) (uint64, error) {
 	return bytesPerRow * n, nil
 }
 
-func getPKSchema(ctx *sql.Context, catalogName, dbName, tableName string) (sql.PrimaryKeySchema, error) {
-	execer, _, _, release, err := adapter.GetCatalogExecutionSnapshotWithLease(ctx)
-	if err != nil {
-		return sql.PrimaryKeySchema{}, err
-	}
-	defer release()
-	return getPKSchemaWithExecutor(ctx, execer, catalogName, dbName, tableName)
-}
-
-func getPKSchemaWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor, catalogName, dbName, tableName string) (sql.PrimaryKeySchema, error) {
+func (t *Table) withSchemaWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor) error {
+	catalogName, schemaName := t.metadataSchema()
 	var schema sql.Schema
 
-	columns, err := queryColumnsWithExecutor(ctx, execer, catalogName, dbName, tableName)
+	columns, err := queryColumnsWithExecutor(ctx, execer, catalogName, schemaName, t.name)
 	if err != nil {
-		return sql.PrimaryKeySchema{}, ErrDuckDB.New(err)
+		return ErrDuckDB.New(err)
 	}
 
 	for _, columnInfo := range columns {
@@ -274,8 +292,8 @@ func getPKSchemaWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor, catal
 			Name:           columnInfo.ColumnName,
 			Type:           columnInfo.DataType,
 			Nullable:       nullable,
-			Source:         tableName,
-			DatabaseSource: dbName,
+			Source:         t.name,
+			DatabaseSource: t.db.name,
 			Default:        defaultValue,
 			Generated:      generated,
 			Virtual:        decodedComment.Meta.Virtual,
@@ -288,10 +306,10 @@ func getPKSchemaWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor, catal
 	}
 
 	// Add primary key columns to the schema
-	primaryKeyOrdinals := getPrimaryKeyOrdinalsWithExecutor(ctx, execer, catalogName, dbName, tableName)
+	primaryKeyOrdinals := getPrimaryKeyOrdinalsWithExecutor(ctx, execer, catalogName, schemaName, t.name)
 	setPrimaryKeyColumns(schema, primaryKeyOrdinals)
 
-	return sql.NewPrimaryKeySchema(schema, primaryKeyOrdinals...), nil
+	return t.applySchema(sql.NewPrimaryKeySchema(schema, primaryKeyOrdinals...))
 }
 
 func setPrimaryKeyColumns(schema sql.Schema, ordinals []int) {
@@ -321,8 +339,8 @@ func getPrimaryKeyOrdinals(ctx *sql.Context, catalogName, dbName, tableName stri
 
 func getPrimaryKeyOrdinalsWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor, catalogName, dbName, tableName string) []int {
 	rows, err := execer.QueryContext(ctx, `
-		SELECT constraint_column_indexes FROM duckdb_constraints() WHERE ((database_name = ? AND schema_name = ? AND table_name = ?) OR (database_name = 'temp' AND schema_name = 'main' AND table_name = ?)) AND constraint_type = 'PRIMARY KEY' LIMIT 1
-	`, catalogName, dbName, tableName, tableName)
+		SELECT constraint_column_indexes FROM duckdb_constraints() WHERE database_name = ? AND schema_name = ? AND table_name = ? AND constraint_type = 'PRIMARY KEY' LIMIT 1
+	`, catalogName, dbName, tableName)
 	if err != nil {
 		panic(ErrDuckDB.New(err))
 	}
@@ -825,7 +843,8 @@ func (t *Table) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 	}
 	defer release()
 
-	columnsInfo, err := queryColumnsWithExecutor(ctx, execer, t.db.catalog, t.db.name, t.name)
+	catalogName, schemaName := t.metadataSchema()
+	columnsInfo, err := queryColumnsWithExecutor(ctx, execer, catalogName, schemaName, t.name)
 	if err != nil {
 		return nil, ErrDuckDB.New(err)
 	}
@@ -835,8 +854,8 @@ func (t *Table) GetIndexes(ctx *sql.Context) ([]sql.Index, error) {
 	}
 
 	// Query to get the indexes for the table
-	rows, err := execer.QueryContext(ctx, `SELECT index_name, is_unique, comment, sql FROM duckdb_indexes() WHERE (database_name = ? AND schema_name = ? AND table_name = ?) or (database_name = 'temp' AND schema_name = 'main' AND table_name = ?)`,
-		t.db.catalog, t.db.name, t.name, t.name)
+	rows, err := execer.QueryContext(ctx, `SELECT index_name, is_unique, comment, sql FROM duckdb_indexes() WHERE database_name = ? AND schema_name = ? AND table_name = ?`,
+		catalogName, schemaName, t.name)
 	if err != nil {
 		return nil, ErrDuckDB.New(err)
 	}
@@ -911,7 +930,8 @@ func (t *Table) ModifyComment(ctx *sql.Context, text string) error {
 	defer t.mu.Unlock()
 
 	comment := NewCommentWithMeta(text, t.comment.Meta)
-	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(t.db.catalog, t.db.name, t.name)+` IS '`+comment.Encode()+`'`)
+	catalogName, schemaName := t.metadataSchema()
+	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(catalogName, schemaName, t.name)+` IS '`+comment.Encode()+`'`)
 	if err != nil {
 		return ErrDuckDB.New(err)
 	}
@@ -932,8 +952,8 @@ func queryColumnsWithExecutor(ctx *sql.Context, execer adapter.SQLExecutor, cata
 	rows, err := execer.QueryContext(ctx, `
 		SELECT column_name, column_index, data_type, is_nullable, column_default, comment, numeric_precision, numeric_scale
 		FROM duckdb_columns()
-		WHERE (database_name = ? AND schema_name = ? AND table_name = ?) OR (database_name = 'temp' AND schema_name = 'main' AND table_name = ?)
-	`, catalogName, schemaName, tableName, tableName)
+		WHERE database_name = ? AND schema_name = ? AND table_name = ?
+	`, catalogName, schemaName, tableName)
 	if err != nil {
 		return nil, err
 	}
@@ -1151,7 +1171,9 @@ func (t *Table) updateExtraTableInfo(ctx *sql.Context, updater func(*ExtraTableI
 	tableInfo := t.comment.Meta
 	updater(&tableInfo)
 	comment := NewCommentWithMeta(t.comment.Text, tableInfo)
-	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(t.db.catalog, t.db.name, t.name)+` IS '`+comment.Encode()+`'`)
+	catalogName, schemaName := t.metadataSchema()
+	name := FullTableName(catalogName, schemaName, t.name)
+	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+name+` IS '`+comment.Encode()+`'`)
 	if err != nil {
 		return ErrDuckDB.New(err)
 	}

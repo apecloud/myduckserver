@@ -79,7 +79,7 @@ func (d *Database) GetTableNames(ctx *sql.Context) ([]string, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	tbls, err := d.tablesInsensitive(ctx, "%")
+	tbls, err := d.tablesInsensitive(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +93,9 @@ func (d *Database) GetTableNames(ctx *sql.Context) ([]string, error) {
 
 // GetTableInsensitive implements sql.Database.
 func (d *Database) GetTableInsensitive(ctx *sql.Context, tblName string) (sql.Table, bool, error) {
+	if tblName == "" {
+		return nil, false, nil
+	}
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
@@ -107,13 +110,13 @@ func (d *Database) GetTableInsensitive(ctx *sql.Context, tblName string) (sql.Ta
 	return tbls[0], true, nil
 }
 
-func (d *Database) tablesInsensitive(ctx *sql.Context, pattern string) ([]*Table, error) {
-	tables, err := d.findTables(ctx, pattern)
+func (d *Database) tablesInsensitive(ctx *sql.Context, name string) ([]*Table, error) {
+	tables, err := d.findTables(ctx, name)
 	if err != nil {
 		ctx.GetLogger().WithFields(logrus.Fields{
 			"catalog":  d.catalog,
 			"database": d.name,
-			"pattern":  pattern,
+			"name":     name,
 		}).WithError(err).Error("Failed to find tables")
 		return nil, err
 	}
@@ -122,7 +125,7 @@ func (d *Database) tablesInsensitive(ctx *sql.Context, pattern string) ([]*Table
 			ctx.GetLogger().WithFields(logrus.Fields{
 				"catalog":  d.catalog,
 				"database": d.name,
-				"pattern":  pattern,
+				"name":     name,
 				"table":    t.Name(),
 			}).WithError(err).Error("Failed to get table schema")
 			return nil, err
@@ -131,22 +134,41 @@ func (d *Database) tablesInsensitive(ctx *sql.Context, pattern string) ([]*Table
 	return tables, nil
 }
 
-func (d *Database) findTables(ctx *sql.Context, pattern string) ([]*Table, error) {
-	rows, err := adapter.QueryCatalog(ctx, "SELECT table_name, has_primary_key, comment FROM duckdb_tables() WHERE (database_name = ? AND schema_name = ? AND table_name ILIKE ?) OR (temporary IS TRUE AND table_name ILIKE ?)", d.catalog, d.name, pattern, pattern)
+func (d *Database) findTables(ctx *sql.Context, name string) ([]*Table, error) {
+	rows, err := adapter.QueryCatalog(ctx, `
+		SELECT table_name, lower(table_name) AS name_key, has_primary_key, comment, temporary
+		FROM duckdb_tables()
+		WHERE ((database_name = ? AND schema_name = ?) OR temporary)
+		  AND (? = '' OR lower(table_name) = lower(?))
+		ORDER BY name_key, temporary DESC
+	`, d.catalog, d.name, name, name)
 	if err != nil {
 		return nil, ErrDuckDB.New(err)
 	}
 	defer rows.Close()
 
 	var tbls []*Table
+	var shadowedName string
 	for rows.Next() {
-		var tblName string
-		var hasPrimaryKey bool
+		var tblName, nameKey string
+		var hasPrimaryKey, temporary bool
 		var comment stdsql.NullString
-		if err := rows.Scan(&tblName, &hasPrimaryKey, &comment); err != nil {
+		if err := rows.Scan(&tblName, &nameKey, &hasPrimaryKey, &comment, &temporary); err != nil {
 			return nil, ErrDuckDB.New(err)
 		}
-		t := NewTable(d, tblName, hasPrimaryKey).withComment(DecodeComment[ExtraTableInfo](comment.String))
+		// A matching temporary table sorts before the permanent table with this key.
+		if nameKey == shadowedName {
+			continue
+		}
+		info := DecodeComment[ExtraTableInfo](comment.String)
+		if temporary {
+			if info.Meta.TemporaryDatabase == "" || info.Meta.TemporaryDatabase != d.name {
+				continue
+			}
+			shadowedName = nameKey
+		}
+		t := NewTable(d, tblName, hasPrimaryKey).withComment(info)
+		t.temporary = temporary
 		tbls = append(tbls, t)
 	}
 	if err := rows.Err(); err != nil {
@@ -317,11 +339,15 @@ func (d *Database) createLocalTableWithExecutor(ctx *sql.Context, name string, s
 
 	// Add comment to the table
 	info := ExtraTableInfo{
+		Collation:  collation,
 		PkOrdinals: schema.PkOrdinals,
 		Replicated: withoutIndex,
 		Sequence:   fullSequenceName,
 		Checks:     nil,
 		Storage:    storage.Kind,
+	}
+	if temporary {
+		info.TemporaryDatabase = d.name
 	}
 	b.WriteString(fmt.Sprintf(
 		"; COMMENT ON TABLE %s IS '%s'",
@@ -348,8 +374,6 @@ func (d *Database) createLocalTableWithExecutor(ctx *sql.Context, name string, s
 		}
 		return ErrDuckDB.New(err)
 	}
-
-	// TODO: support collation
 
 	return nil
 }

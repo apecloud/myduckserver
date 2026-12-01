@@ -94,19 +94,13 @@ func (p *mysqlParser) ParseSimple(query string) (sqlparser.Statement, error) {
 	stmt, err := p.Parser.ParseSimple(compat.query)
 	stmt = normalizeMySQLStatement(stmt, compat.replacements)
 	if err == nil {
-		err = validateMySQLTableStorageStatement(stmt)
+		err = validateMySQLStatement(stmt, compat.query, false)
 	}
 	return stmt, err
 }
 
 func (p *mysqlParser) Parse(ctx *sql.Context, query string, multi bool) (sqlparser.Statement, string, string, error) {
-	compat := rewriteMySQLCompatibility(query)
-	stmt, parsed, remainder, err := p.Parser.Parse(ctx, compat.query, multi)
-	stmt = normalizeMySQLStatement(stmt, compat.replacements)
-	if err == nil {
-		err = validateMySQLTableStorageStatement(stmt)
-	}
-	return stmt, compat.restoreParsedQuery(parsed), remainder, err
+	return p.ParseWithOptions(ctx, query, ';', multi, sql.LoadSqlMode(ctx).ParserOptions())
 }
 
 func (p *mysqlParser) ParseWithOptions(
@@ -120,7 +114,7 @@ func (p *mysqlParser) ParseWithOptions(
 	stmt, parsed, remainder, err := p.Parser.ParseWithOptions(ctx, compat.query, delimiter, multi, options)
 	stmt = normalizeMySQLStatement(stmt, compat.replacements)
 	if err == nil {
-		err = validateMySQLTableStorageStatement(stmt)
+		err = validateMySQLStatement(stmt, parsed, options.AnsiQuotes)
 	}
 	return stmt, compat.restoreParsedQuery(parsed), remainder, err
 }
@@ -134,9 +128,40 @@ func (p *mysqlParser) ParseOneWithOptions(
 	stmt, index, err := p.Parser.ParseOneWithOptions(ctx, compat.query, options)
 	stmt = normalizeMySQLStatement(stmt, compat.replacements)
 	if err == nil {
-		err = validateMySQLTableStorageStatement(stmt)
+		err = validateMySQLStatement(stmt, compat.query[:min(index, len(compat.query))], options.AnsiQuotes)
 	}
 	return stmt, compat.originalOffset(index), err
+}
+
+// Vitess represents CONVERT TO CHARACTER SET and DEFAULT CHARACTER SET with
+// the same AlterCollationSpec. Reject conversion while we still have the SQL
+// for this statement, before GMS can apply it as a default-only change.
+func validateMySQLStatement(stmt sqlparser.Statement, query string, ansiQuotes bool) error {
+	switch stmt.(type) {
+	case *sqlparser.DDL, *sqlparser.AlterTable:
+		tokenizer := sqlparser.NewStringTokenizer(query)
+		if ansiQuotes {
+			tokenizer = sqlparser.NewStringTokenizerForAnsiQuotes(query)
+		}
+		clause := [...]int{sqlparser.CONVERT, sqlparser.TO, sqlparser.CHARACTER, sqlparser.SET}
+		matched := 0
+		for token, _ := tokenizer.Scan(); token != 0; token, _ = tokenizer.Scan() {
+			if token == sqlparser.COMMENT {
+				continue
+			}
+			if token == sqlparser.CONVERT {
+				matched = 1
+			} else if token == clause[matched] {
+				matched++
+				if matched == len(clause) {
+					return sql.ErrUnsupportedFeature.New("ALTER TABLE ... CONVERT TO CHARACTER SET")
+				}
+			} else {
+				matched = 0
+			}
+		}
+	}
+	return validateMySQLTableStorageStatement(stmt)
 }
 
 // validateMySQLTableStorageStatement runs before the planner turns table
