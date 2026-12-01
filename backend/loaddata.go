@@ -1,6 +1,9 @@
 package backend
 
 import (
+	"context"
+	stdsql "database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -8,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/dolthub/go-mysql-server/sql"
@@ -77,6 +82,9 @@ func (db *DuckBuilder) buildClientSideLoadData(ctx *sql.Context, insert *plan.In
 	if err != nil {
 		return nil, err
 	}
+	if load.FieldsEscapedBy == `\` {
+		return db.executeLoadData(ctx, insert, dst, load, "", reader)
+	}
 	defer reader.Close()
 
 	pipePath, err := db.CreatePipe(ctx, "load-data")
@@ -95,10 +103,10 @@ func (db *DuckBuilder) buildClientSideLoadData(ctx *sql.Context, insert *plan.In
 		io.Copy(pipe, reader)
 	}()
 
-	return db.executeLoadData(ctx, insert, dst, load, pipePath)
+	return db.executeLoadData(ctx, insert, dst, load, pipePath, nil)
 }
 
-// In the non-local case, we can directly use the file path to read the data.
+// Check the server-side path before opening it or passing it to DuckDB.
 func (db *DuckBuilder) buildServerSideLoadData(ctx *sql.Context, insert *plan.InsertInto, dst sql.InsertableTable, load *plan.LoadData) (sql.RowIter, error) {
 	_, secureFileDir, ok := sql.SystemVariables.GetGlobal("secure_file_priv")
 	if !ok {
@@ -108,10 +116,30 @@ func (db *DuckBuilder) buildServerSideLoadData(ctx *sql.Context, insert *plan.In
 	if err := isUnderSecureFileDir(secureFileDir, load.File); err != nil {
 		return nil, sql.ErrLoadDataCannotOpen.New(err.Error())
 	}
-	return db.executeLoadData(ctx, insert, dst, load, load.File)
+	// Let DuckDB decompress named server files and read their original CSV dialect.
+	ext := strings.ToLower(filepath.Ext(load.File))
+	if load.FieldsEscapedBy == `\` && ext != ".gz" && ext != ".zst" {
+		input, err := os.Open(load.File)
+		if err != nil {
+			return nil, sql.ErrLoadDataCannotOpen.New(err.Error())
+		}
+		return db.executeLoadData(ctx, insert, dst, load, "", input)
+	}
+	return db.executeLoadData(ctx, insert, dst, load, load.File, nil)
 }
 
-func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto, dst sql.InsertableTable, load *plan.LoadData, filePath string) (sql.RowIter, error) {
+func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto, dst sql.InsertableTable, load *plan.LoadData, filePath string, input io.ReadCloser) (sql.RowIter, error) {
+	var closeInput func()
+	if input != nil {
+		closeInput = sync.OnceFunc(func() { input.Close() })
+		defer closeInput()
+		path, err := db.CreatePipe(ctx, "load-data")
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(path)
+		filePath = path
+	}
 	// Build the DuckDB INSERT INTO statement.
 	var b strings.Builder
 	b.Grow(256)
@@ -171,47 +199,17 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 
 	b.WriteString(" FROM ")
 	b.WriteString("read_csv('")
-	b.WriteString(filePath)
+	b.WriteString(strings.ReplaceAll(filePath, "'", "''"))
 	b.WriteString("'")
 
 	b.WriteString(", auto_detect = false")
 	b.WriteString(", header = false")
 	b.WriteString(", null_padding = true")
 
-	b.WriteString(", new_line = ")
-	if len(load.LinesTerminatedBy) == 1 {
-		b.WriteString(singleQuotedDuckChar(load.LinesTerminatedBy))
+	if input != nil {
+		b.WriteString(`, new_line = '\n', sep = ',', quote = '"', escape = '"', nullstr = 'NULL', allow_quoted_nulls = false, parallel = false`)
 	} else {
-		b.WriteString(`'\r\n'`)
-	}
-
-	b.WriteString(", sep = ")
-	b.WriteString(singleQuotedDuckChar(load.FieldsTerminatedBy))
-
-	b.WriteString(", quote = ")
-	b.WriteString(singleQuotedDuckChar(load.FieldsEnclosedBy))
-
-	// TODO(fan): DuckDB does not support the `\` escape mode of MySQL yet.
-	if load.FieldsEscapedBy == `\` {
-		b.WriteString(`, escape = ''`)
-	} else {
-		b.WriteString(", escape = ")
-		b.WriteString(singleQuotedDuckChar(load.FieldsEscapedBy))
-	}
-
-	// > If FIELDS ENCLOSED BY is not empty, a field containing
-	// > the literal word NULL as its value is read as a NULL value.
-	// > If FIELDS ESCAPED BY is empty, NULL is written as the word NULL.
-	b.WriteString(", allow_quoted_nulls = false, nullstr = ")
-	if len(load.FieldsEnclosedBy) > 0 || len(load.FieldsEscapedBy) == 0 {
-		b.WriteString(`'NULL'`)
-	} else {
-		b.WriteString(`'\N'`)
-	}
-
-	if load.IgnoreNum > 0 {
-		b.WriteString(", skip = ")
-		b.WriteString(strconv.FormatInt(load.IgnoreNum, 10))
+		writeLoadDataCSVOptions(&b, load)
 	}
 
 	b.WriteString(", columns = ")
@@ -225,7 +223,14 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 	duckSQL := b.String()
 	ctx.GetLogger().Trace(duckSQL)
 
-	result, err := execer.ExecContext(ctx, duckSQL)
+	var result stdsql.Result
+	if input == nil {
+		result, err = execer.ExecContext(ctx, duckSQL)
+	} else {
+		result, err = streamDecodedLoadData(ctx, input, closeInput, load, filePath, loadDataMaxLineSize, func(runCtx context.Context) (stdsql.Result, error) {
+			return execer.ExecContext(runCtx, duckSQL)
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -250,6 +255,81 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 	iter = wrapDuckLakeOperationIterWithContext(ctx, iter, snapshotRelease)
 	release = nil
 	return iter, nil
+}
+
+// streamDecodedLoadData joins the producer even when DuckDB rejects the
+// statement before opening its FIFO or stops consuming it after a cast error.
+func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func(), load *plan.LoadData, path string, maxFieldSize int, exec func(context.Context) (stdsql.Result, error)) (stdsql.Result, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(ctx, closeInput)
+	defer stop()
+
+	opened := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		pipe, err := os.OpenFile(path, os.O_WRONLY, 0)
+		close(opened)
+		if err == nil {
+			err = decodeLoadData(input, pipe, load, maxFieldSize)
+			if err != nil {
+				cancel()
+				// DuckDB may reach EOF before cancellation takes effect. Even if the
+				// buffered CSV ends inside quotes, a closing quote followed by a
+				// letter or '!' makes this suffix invalid. A closed reader is fine.
+				_, _ = pipe.WriteString("\n\"x\"!\n")
+			}
+			pipe.Close()
+		}
+		done <- err
+	}()
+	result, err := exec(runCtx)
+	if err != nil {
+		// Pair a pending writer open and immediately drop our read end.
+		if r, openErr := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0); openErr == nil {
+			<-opened
+			r.Close()
+		}
+		closeInput()
+	}
+	return result, errors.Join(err, <-done)
+}
+
+func writeLoadDataCSVOptions(b *strings.Builder, load *plan.LoadData) {
+	b.WriteString(", new_line = ")
+	if len(load.LinesTerminatedBy) == 1 {
+		b.WriteString(singleQuotedDuckChar(load.LinesTerminatedBy))
+	} else {
+		b.WriteString(`'\r\n'`)
+	}
+
+	b.WriteString(", sep = ")
+	b.WriteString(singleQuotedDuckChar(load.FieldsTerminatedBy))
+
+	b.WriteString(", quote = ")
+	b.WriteString(singleQuotedDuckChar(load.FieldsEnclosedBy))
+
+	b.WriteString(", escape = ")
+	if load.FieldsEscapedBy == `\` {
+		b.WriteString("''") // historical read_csv behavior for compressed server files
+	} else {
+		b.WriteString(singleQuotedDuckChar(load.FieldsEscapedBy))
+	}
+
+	// > If FIELDS ENCLOSED BY is not empty, a field containing
+	// > the literal word NULL as its value is read as a NULL value.
+	// > If FIELDS ESCAPED BY is empty, NULL is written as the word NULL.
+	b.WriteString(", allow_quoted_nulls = false, nullstr = ")
+	if len(load.FieldsEnclosedBy) > 0 || len(load.FieldsEscapedBy) == 0 {
+		b.WriteString(`'NULL'`)
+	} else {
+		b.WriteString(`'\N'`)
+	}
+
+	if load.IgnoreNum > 0 {
+		b.WriteString(", skip = ")
+		b.WriteString(strconv.FormatInt(load.IgnoreNum, 10))
+	}
 }
 
 func singleQuotedDuckChar(s string) string {
