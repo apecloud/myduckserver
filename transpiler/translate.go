@@ -1364,6 +1364,11 @@ def rewrite_mysql_for_duckdb(node):
                     false=inner,
                 )
                 return exp.Cast(this=wrapped, to=to)
+    return node
+
+def rewrite_mysql_select(node):
+    if not isinstance(node, exp.Select):
+        return node
     # MySQL allows ORDER BY a non-selected column on a lone aggregate.
     # The result is one row, so drop the ORDER BY for DuckDB.
     if isinstance(node, exp.Select) and node.args.get("order") is not None and node.args.get("group") is None:
@@ -1416,7 +1421,7 @@ def rewrite_mysql_for_duckdb(node):
             inner = e.this if isinstance(e, exp.Alias) else e
             return isinstance(inner, exp.Anonymous) and str(inner.this).lower() == "any_value"
         def _in_group(e, idx):
-            if str(idx) in group_keys:
+            if str(idx) in group_keys or (e.alias and e.alias.lower() in group_keys):
                 return True
             ident = e.sql(dialect="duckdb").lower()
             if ident in group_keys:
@@ -1424,6 +1429,7 @@ def rewrite_mysql_for_duckdb(node):
             inner = e.this if isinstance(e, exp.Alias) else e
             return inner.sql(dialect="duckdb").lower() in group_keys
         new_exprs = []
+        wrapped_columns = {}
         changed = False
         for idx, e in enumerate(exprs, 1):
             if _has_outer_agg(e) or isinstance(e, exp.Star) or _already_any_value(e) or _in_group(e, idx) or not _has_outer_column(e):
@@ -1432,6 +1438,8 @@ def rewrite_mysql_for_duckdb(node):
             alias = e.alias if isinstance(e, exp.Alias) else None
             inner = e.this if isinstance(e, exp.Alias) else e
             wrapped = exp.Anonymous(this="any_value", expressions=[inner])
+            if isinstance(inner, exp.Column):
+                wrapped_columns[_col_key(inner)] = wrapped.copy()
             if alias:
                 wrapped = exp.alias_(wrapped, alias)
             new_exprs.append(wrapped)
@@ -1439,24 +1447,33 @@ def rewrite_mysql_for_duckdb(node):
         if changed:
             updated = node.copy()
             updated.set("expressions", new_exprs)
-            return updated
+            order = updated.args.get("order")
+            if order and wrapped_columns:
+                def grouped_order(n):
+                    if isinstance(n, exp.Column) and not n.find_ancestor(exp.AggFunc, exp.Subquery):
+                        return wrapped_columns.get(_col_key(n), n).copy()
+                    return n
+                updated.set("order", order.transform(grouped_order))
+            node = updated
     # MySQL HAVING can use SELECT aliases. Substitute the aliased expression.
     if isinstance(node, exp.Select) and node.args.get("having") is not None:
         aliases = {}
         for e in node.expressions or []:
             if isinstance(e, exp.Alias) and e.alias:
                 aliases[str(e.alias).lower()] = e.this
-        if aliases:
-            def _replace_having_alias(n):
-                if isinstance(n, exp.Column) and not n.table and n.name and n.name.lower() in aliases:
-                    return aliases[n.name.lower()]
-                return n
-            having = node.args.get("having")
-            new_having = having.transform(_replace_having_alias)
-            if new_having is not having:
-                updated = node.copy()
-                updated.set("having", new_having)
-                return updated
+        group = node.args.get("group")
+        grouped_names = {g.name.lower() for g in group.expressions if isinstance(g, exp.Column)} if group else set()
+        def replace_alias(n):
+            if (isinstance(n, exp.Column) and not n.table and n.name.lower() not in grouped_names
+                    and not n.find_ancestor(exp.AggFunc, exp.Subquery)):
+                return aliases.get(n.name.lower(), n).copy()
+            return n
+        predicate = node.args["having"].this.transform(replace_alias)
+        if group is None and not any(_has_outer_agg(e) for e in [predicate, *node.expressions]):
+            node.set("where", _and_where(node.args.get("where"), predicate))
+            node.set("having", None)
+        else:
+            node.set("having", exp.Having(this=predicate))
     return node
 
 def transpile_mysql_to_duckdb(sql: str) -> str:
@@ -1503,6 +1520,13 @@ def transpile_mysql_to_duckdb(sql: str) -> str:
             return exp.Null()
         return rewrite_mysql_for_duckdb(node)
     tree = trees[0].transform(normalize_mysql_aggregates)
+    for select in reversed(list(tree.find_all(exp.Select))):
+        rewritten = rewrite_mysql_select(select)
+        if rewritten is not select:
+            if select is tree:
+                tree = rewritten
+            else:
+                select.replace(rewritten)
     tree = tree.transform(rewrite_with_insert_context)
     if isinstance(tree, exp.Insert):
         if was_replace:
