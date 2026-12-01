@@ -131,7 +131,7 @@ def _and_where(where, extra):
         return where
     if where is None:
         return exp.Where(this=extra)
-    return exp.Where(this=exp.And(this=where.this, expression=extra))
+    return exp.Where(this=exp.and_(where.this, extra))
 
 def _match_target(src, tgt_name):
     if not tgt_name:
@@ -1342,114 +1342,59 @@ def rewrite_mysql_for_duckdb(node):
     return node
 
 def rewrite_mysql_select(node):
-    if not isinstance(node, exp.Select):
-        return node
-    # MySQL allows ORDER BY a non-selected column on a lone aggregate.
-    # The result is one row, so drop the ORDER BY for DuckDB.
-    if isinstance(node, exp.Select) and node.args.get("order") is not None and node.args.get("group") is None:
-        exprs = list(node.expressions or [])
-        def _is_agg_or_lit(e):
-            if e is None or isinstance(e, exp.Star):
-                return False
-            if isinstance(e, exp.Literal):
-                return True
-            # Window aggregates still return one row per input row.
-            if any(isinstance(x, exp.Window) for x in e.walk()):
-                return False
-            return _has_outer_agg(e)
-        if exprs and all(_is_agg_or_lit(e) for e in exprs):
-            updated = node.copy()
-            updated.set("order", None)
-            return updated
-    # MySQL allows SELECT pk, SUM(c) without GROUP BY when ONLY_FULL_GROUP_BY is off.
-    # DuckDB requires the extra columns to be aggregated; ANY_VALUE matches that mode.
-    if isinstance(node, exp.Select) and node.args.get("group") is None:
-        exprs = list(node.expressions or [])
-        def _already_any_value(e):
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return isinstance(inner, exp.Anonymous) and str(inner.this).lower() == "any_value"
-        if exprs and any(_has_outer_agg(e) for e in exprs) and any(not _has_outer_agg(e) for e in exprs):
-            new_exprs = []
-            for e in exprs:
-                if _has_outer_agg(e) or isinstance(e, exp.Star) or _already_any_value(e) or not _has_outer_column(e):
-                    new_exprs.append(e)
-                    continue
-                alias = e.alias if isinstance(e, exp.Alias) else None
-                inner = e.this if isinstance(e, exp.Alias) else e
-                wrapped = exp.Anonymous(this="any_value", expressions=[inner])
-                if alias:
-                    wrapped = exp.alias_(wrapped, alias)
-                new_exprs.append(wrapped)
-            updated = node.copy()
-            updated.set("expressions", new_exprs)
-            return updated
-    # MySQL also allows SELECT s, i GROUP BY i. Wrap non-grouped, non-agg columns.
-    if isinstance(node, exp.Select) and node.args.get("group") is not None:
-        exprs = list(node.expressions or [])
-        group_exprs = list(node.args.get("group").expressions or [])
-        group_keys = set()
-        for g in group_exprs:
-            group_keys.add(g.sql(dialect="duckdb").lower())
-            if isinstance(g, exp.Literal) and g.is_int:
-                group_keys.add(str(int(g.this)))
-        def _already_any_value(e):
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return isinstance(inner, exp.Anonymous) and str(inner.this).lower() == "any_value"
-        def _in_group(e, idx):
-            if str(idx) in group_keys or (e.alias and e.alias.lower() in group_keys):
-                return True
-            ident = e.sql(dialect="duckdb").lower()
-            if ident in group_keys:
-                return True
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return inner.sql(dialect="duckdb").lower() in group_keys
-        new_exprs = []
+    group = node.args.get("group")
+    order = node.args.get("order")
+    projections = node.expressions
+    has_aggregate = any(_has_outer_agg(e) for e in projections)
+    if order and not group and has_aggregate:
+        # An ordinary aggregate with only literal companions returns one row.
+        if all(isinstance(e, exp.Literal) or (_has_outer_agg(e) and not e.find(exp.Window)) for e in projections):
+            node.set("order", None)
+
+    terms = group.expressions if group else []
+    grouped_names = {g.name.lower() for g in terms if isinstance(g, exp.Column)}
+    if group or has_aggregate:
+        group_keys = {g.sql(dialect="duckdb").lower() for g in terms}
         wrapped_columns = {}
-        changed = False
-        for idx, e in enumerate(exprs, 1):
-            if _has_outer_agg(e) or isinstance(e, exp.Star) or _already_any_value(e) or _in_group(e, idx) or not _has_outer_column(e):
-                new_exprs.append(e)
+        for idx, projection in enumerate(projections, 1):
+            inner = projection.unalias()
+            if _has_outer_agg(inner) or not _has_outer_column(inner):
                 continue
-            alias = e.alias if isinstance(e, exp.Alias) else None
-            inner = e.this if isinstance(e, exp.Alias) else e
-            wrapped = exp.Anonymous(this="any_value", expressions=[inner])
+            if (str(idx) in group_keys or projection.alias.lower() in grouped_names
+                    or inner.sql(dialect="duckdb").lower() in group_keys):
+                continue
+            # DuckDB requires non-grouped columns to be aggregated even when
+            # the MySQL analyzer permits this projection.
+            wrapped = exp.AnyValue(this=inner.copy())
             if isinstance(inner, exp.Column):
-                wrapped_columns[_col_key(inner)] = wrapped.copy()
-            if alias:
-                wrapped = exp.alias_(wrapped, alias)
-            new_exprs.append(wrapped)
-            changed = True
-        if changed:
-            updated = node.copy()
-            updated.set("expressions", new_exprs)
-            order = updated.args.get("order")
-            if order and wrapped_columns:
-                def grouped_order(n):
-                    if isinstance(n, exp.Column) and not n.find_ancestor(exp.AggFunc, exp.Subquery):
-                        return wrapped_columns.get(_col_key(n), n).copy()
-                    return n
-                updated.set("order", order.transform(grouped_order))
-            node = updated
-    # MySQL HAVING can use SELECT aliases. Substitute the aliased expression.
-    if isinstance(node, exp.Select) and node.args.get("having") is not None:
-        aliases = {}
-        for e in node.expressions or []:
-            if isinstance(e, exp.Alias) and e.alias:
-                aliases[str(e.alias).lower()] = e.this
-        group = node.args.get("group")
-        grouped_names = {g.name.lower() for g in group.expressions if isinstance(g, exp.Column)} if group else set()
-        def replace_alias(n):
-            if (isinstance(n, exp.Column) and not n.table and n.name.lower() not in grouped_names
-                    and not n.find_ancestor(exp.AggFunc, exp.Subquery)):
-                return aliases.get(n.name.lower(), n).copy()
-            return n
-        predicate = node.args["having"].this.transform(replace_alias)
-        if group is None and not any(_has_outer_agg(e) for e in [predicate, *node.expressions]):
-            node.set("where", _and_where(node.args.get("where"), predicate))
-            node.set("having", None)
-        else:
-            node.set("having", exp.Having(this=predicate))
-    return node
+                wrapped_columns[_col_key(inner)] = wrapped
+            inner.replace(wrapped)
+        if order and wrapped_columns:
+            def grouped_order(n):
+                if isinstance(n, exp.Column) and not n.find_ancestor(exp.AggFunc, exp.Subquery):
+                    wrapped = wrapped_columns.get(_col_key(n))
+                    if wrapped is not None:
+                        return wrapped.copy()
+                return n
+            node.set("order", order.transform(grouped_order))
+
+    having = node.args.get("having")
+    if having is None:
+        return
+    aliases = {e.alias.lower(): e.this for e in node.expressions if isinstance(e, exp.Alias)}
+    def replace_alias(n):
+        if (isinstance(n, exp.Column) and not n.table and n.name.lower() not in grouped_names
+                and not n.find_ancestor(exp.AggFunc, exp.Subquery)):
+            value = aliases.get(n.name.lower())
+            if value is not None:
+                return value.copy()
+        return n
+    predicate = having.this.transform(replace_alias)
+    if not group and not has_aggregate and not _has_outer_agg(predicate):
+        node.set("where", _and_where(node.args.get("where"), predicate))
+        node.set("having", None)
+    else:
+        node.set("having", exp.Having(this=predicate))
 
 def transpile_mysql_to_duckdb(sql: str) -> str:
     import re
@@ -1495,13 +1440,9 @@ def transpile_mysql_to_duckdb(sql: str) -> str:
             return exp.Null()
         return rewrite_mysql_for_duckdb(node)
     tree = trees[0].transform(normalize_mysql_aggregates)
+    # Process inner query scopes before an outer projection copies them.
     for select in reversed(list(tree.find_all(exp.Select))):
-        rewritten = rewrite_mysql_select(select)
-        if rewritten is not select:
-            if select is tree:
-                tree = rewritten
-            else:
-                select.replace(rewritten)
+        rewrite_mysql_select(select)
     tree = tree.transform(rewrite_with_insert_context)
     if isinstance(tree, exp.Insert):
         if was_replace:

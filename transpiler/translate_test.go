@@ -18,6 +18,11 @@ func TestTranslate(t *testing.T) {
 	}{
 
 		{
+			name:     "non-aggregate HAVING filters the entire WHERE result",
+			input:    "SELECT id AS n FROM t WHERE a = 1 OR b = 2 HAVING n = 3",
+			expected: "SELECT id AS n FROM t WHERE (a = 1 OR b = 2) AND id = 3",
+		},
+		{
 			name:     "XOR coerces the operand before NOT",
 			input:    "SELECT v XOR NOT v FROM t",
 			expected: "SELECT (__SYS__.MYSQL_NUMBER(v) <> 0) <> NOT ((__SYS__.MYSQL_NUMBER(v) <> 0)) FROM t",
