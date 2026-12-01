@@ -126,7 +126,7 @@ func TestExecuteLoadDataRetainsSnapshotLeaseUntilResultEOF(t *testing.T) {
 	expectLoadDataExec(mock)
 	insert, table, load := newLoadDataTestInputs()
 
-	iter, err := (&DuckBuilder{}).executeLoadData(ctx, insert, table, load, "input.csv")
+	iter, err := (&DuckBuilder{}).executeLoadData(ctx, insert, table, load, "input.csv", nil)
 	require.NoError(t, err)
 	require.Zero(t, session.releaseCalls.Load(), "the snapshot must cover the returned result iterator")
 
@@ -147,7 +147,7 @@ func TestExecuteLoadDataReleasesSnapshotLeaseOnEarlyClose(t *testing.T) {
 	expectLoadDataExec(mock)
 	insert, table, load := newLoadDataTestInputs()
 
-	iter, err := (&DuckBuilder{}).executeLoadData(ctx, insert, table, load, "input.csv")
+	iter, err := (&DuckBuilder{}).executeLoadData(ctx, insert, table, load, "input.csv", nil)
 	require.NoError(t, err)
 	require.ErrorIs(t, iter.Close(ctx), errDuckLakeOperationClosedBeforeEOF)
 	require.Equal(t, int32(1), session.releaseCalls.Load())

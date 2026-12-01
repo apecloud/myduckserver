@@ -1,0 +1,89 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	stdsql "database/sql"
+	"errors"
+	"io"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"testing/iotest"
+
+	"github.com/dolthub/go-mysql-server/sql/plan"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDecodeLoadData(t *testing.T) {
+	for _, test := range []struct {
+		name, input, want string
+		sep, quote, line  string
+		ignore            int64
+	}{
+		{"trailing escape", "a\\", "\"a\\\"\n", "\t", "", "\n", 0},
+		{"empty input", "", "", "\t", "", "\n", 0},
+		{"empty fields", "\n\t", "\"\"\n\"\",\"\"\n", "\t", "", "\n", 0},
+		{"null and escaped N", `\N,\\N,x\N,\Nx,N,NULL`, "NULL,\"\\N\",\"xN\",\"Nx\",\"N\",\"NULL\"\n", ",", "", "\n", 0},
+		{"unknown and controls", `\q\0\b\n\r\t\Z`, "\"q\x00\b\n\r\t\x1a\"\n", "\t", "", "\n", 0},
+		{"enclosures", "\"a\"\"b\"|\"c\\\"d\"|\"e\"f\"|NULL|\"NULL\"|\"\\N\"\r\n", "\"a\"\"b\",\"c\"\"d\",\"e\"\"f\",NULL,\"NULL\",NULL\n", "|", "\"", "\r\n", 0},
+		{"unfinished enclosure at EOF", "\"abc", "\"\"\"abc\"\n", ",", "\"", "\n", 0},
+		{"backslash enclosure", `\a\\b\|\x\n\`, "\"a\\b\",\"x\\n\"\n", "|", "\\", "\n", 0},
+		{"ignore logical records", "a\\\nb|d\n\"e\nf\"|g\nx|y\n", "\"x\",\"y\"\n", "|", "\"", "\n", 2},
+		{"split CRLF and lone CR", "a\\\r\nb|c\rd\r\n", "\"a\r\nb\",\"c\rd\"\n", "|", "", "\r\n", 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			load := &plan.LoadData{FieldsTerminatedBy: test.sep, FieldsEnclosedBy: test.quote, LinesTerminatedBy: test.line, IgnoreNum: test.ignore}
+			var out bytes.Buffer
+			require.NoError(t, decodeLoadData(iotest.OneByteReader(strings.NewReader(test.input)), &out, load))
+			require.Equal(t, test.want, out.String())
+		})
+	}
+}
+
+func TestDecodeLoadDataCrossesBufferBoundary(t *testing.T) {
+	prefix := strings.Repeat("x", 64*1024-1)
+	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\r\n"}
+	var out bytes.Buffer
+	require.NoError(t, decodeLoadData(strings.NewReader(prefix+"\\\ty\r\n"), &out, load))
+	require.Equal(t, "\""+prefix+"\ty\"\n", out.String())
+}
+
+func TestDecodeLoadDataReadError(t *testing.T) {
+	want := errors.New("interrupted upload")
+	in := io.MultiReader(strings.NewReader("1\tabc\n2\t\\"), iotest.ErrReader(want))
+	require.ErrorIs(t, decodeLoadData(in, io.Discard, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}), want)
+}
+
+func TestDecodedLoadDataAbortsFailedRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input.pipe")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	db, err := stdsql.Open("duckdb", "")
+	require.NoError(t, err)
+	defer db.Close()
+	_, err = db.Exec("CREATE TABLE imported(i INTEGER)")
+	require.NoError(t, err)
+
+	// Supply enough data for DuckDB to start inserting before the source fails.
+	want := errors.New("upload failed")
+	src := io.MultiReader(strings.NewReader(strings.Repeat("123\n", 100000)), iotest.ErrReader(want))
+	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}
+	_, err = streamDecodedLoadData(t.Context(), src, func() {}, load, path, func(ctx context.Context) (stdsql.Result, error) {
+		return db.ExecContext(ctx, "INSERT INTO imported SELECT * FROM read_csv(?, columns={'i':'INTEGER'}, header=false, parallel=false)", path)
+	})
+	require.ErrorIs(t, err, want)
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM imported").Scan(&count))
+	require.Zero(t, count)
+}
+
+func TestDecodedLoadDataUnblocksOnBindError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input.pipe")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	want := errors.New("target missing")
+	_, err := streamDecodedLoadData(t.Context(), strings.NewReader("1\n"), func() {}, &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}, path, func(context.Context) (stdsql.Result, error) {
+		return nil, want
+	})
+	require.ErrorIs(t, err, want)
+}
