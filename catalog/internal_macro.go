@@ -87,16 +87,44 @@ var InternalMacros = []InternalMacro{
 		Definitions: []MacroDefinition{{Params: []string{"relation_name", "column_name"}, DDL: "NULL::VARCHAR"}},
 	},
 	{
+		Schema: SchemaNameSYS,
+		Name:   "quote_ident",
+		// PostgreSQL 16 quote_identifier quotes every keyword except UNRESERVED_KEYWORD
+		// (src/include/parser/kwlist.h). DuckDB uses different keyword categories.
+		Definitions: []MacroDefinition{{Params: []string{"ident"}, DDL: `CASE
+    WHEN regexp_full_match(ident, '[a-z_][a-z0-9_]*') AND ident NOT IN (
+        'all','analyse','analyze','and','any','array','as','asc','asymmetric','authorization','between','bigint',
+        'binary','bit','boolean','both','case','cast','char','character','check','coalesce','collate','collation',
+        'column','concurrently','constraint','create','cross','current_catalog','current_date','current_role',
+        'current_schema','current_time','current_timestamp','current_user','dec','decimal','default','deferrable',
+        'desc','distinct','do','else','end','except','exists','extract','false','fetch','float','for','foreign',
+        'freeze','from','full','grant','greatest','group','grouping','having','ilike','in','initially','inner',
+        'inout','int','integer','intersect','interval','into','is','isnull','join','json_array','json_arrayagg',
+        'json_object','json_objectagg','lateral','leading','least','left','like','limit','localtime','localtimestamp',
+        'national','natural','nchar','none','normalize','not','notnull','null','nullif','numeric','offset','on',
+        'only','or','order','out','outer','overlaps','overlay','placing','position','precision','primary','real',
+        'references','returning','right','row','select','session_user','setof','similar','smallint','some',
+        'substring','symmetric','system_user','table','tablesample','then','time','timestamp','to','trailing',
+        'treat','trim','true','union','unique','user','using','values','varchar','variadic','verbose','when',
+        'where','window','with','xmlattributes','xmlconcat','xmlelement','xmlexists','xmlforest','xmlnamespaces',
+        'xmlparse','xmlpi','xmlroot','xmlserialize','xmltable') THEN ident
+    ELSE '"' || replace(ident, '"', '""') || '"' END`}},
+	},
+	{
 		Schema: "pg_catalog",
 		Name:   "pg_get_constraintdef",
-		// PostgreSQL omits the referenced schema when the target is visible.
-		// Match the FK clause after its column list, including quoted column names.
+		// DuckDB's constraint_text can be empty for self-references and can lose
+		// identifier quoting. Reconstruct FKs from the ordered catalog keys.
 		Definitions: []MacroDefinition{{Params: []string{"constraint_oid", "pretty_bool := false"}, DDL: `(
-    SELECT CASE WHEN referenced_schema IS NOT NULL AND __sys__.pg_table_is_visible(confrelid)
-        THEN regexp_replace(definition, '^(FOREIGN KEY \((?:"(?:[^"]|"")*"|[^")])*\) REFERENCES )'
-                            || regexp_escape(referenced_schema || '.'), '\1')
+    SELECT CASE WHEN contype = 'f' THEN
+        'FOREIGN KEY (' || array_to_string(list_transform(key_names, lambda col: __sys__.quote_ident(col)), ', ')
+        || ') REFERENCES ' || CASE WHEN __sys__.pg_table_is_visible(confrelid) THEN ''
+                                   ELSE __sys__.quote_ident(referenced_schema) || '.' END
+        || __sys__.quote_ident(referenced_table) || '('
+        || array_to_string(list_transform(referenced_key_names, lambda col: __sys__.quote_ident(col)), ', ') || ')'
         ELSE definition END
-    FROM (SELECT oid AS definition_oid, definition, confrelid, referenced_schema FROM __sys__.pg_constraint) defs
+    FROM (SELECT oid AS definition_oid, contype, definition, confrelid, key_names,
+                 referenced_schema, referenced_table, referenced_key_names FROM __sys__.pg_constraint) defs
     WHERE definition_oid = constraint_oid)`}},
 	},
 	{

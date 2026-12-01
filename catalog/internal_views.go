@@ -94,7 +94,8 @@ SELECT c.oid, c.constraint_name AS conname, n.oid AS connamespace,
     CASE WHEN pk.oid IS NOT NULL THEN
         list_transform(c.referenced_column_names, lambda col: list_position(cols.names, lower(col))::SMALLINT) END AS confkey,
     NULL AS conpfeqop, NULL AS conppeqop, NULL AS conffeqop, NULL AS conexclop,
-    c.expression AS conbin, c.constraint_text AS definition, c.constraint_column_names AS key_names, pk.schema_name AS referenced_schema
+    c.expression AS conbin, c.constraint_text AS definition, c.constraint_column_names AS key_names,
+    pk.schema_name AS referenced_schema, pk.table_name AS referenced_table, pk.constraint_column_names AS referenced_key_names
 FROM keys c JOIN __sys__.pg_namespace n ON n.nspname = c.schema_name
 LEFT JOIN referenced_keys pk ON pk.database_oid = c.database_oid AND pk.schema_oid = c.schema_oid
     AND lower(pk.table_name) = lower(c.referenced_table)

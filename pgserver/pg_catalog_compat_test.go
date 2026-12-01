@@ -2,6 +2,7 @@ package pgserver
 
 import (
 	"context"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -316,6 +317,55 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 			{17, -1, "bytea"}, {114, -1, "json"}, {25, -1, "text"},
 			{1700, (12<<16 | 2) + 4, "numeric(12,2)"}, {25, -1, "text"},
 		}, types)
+	})
+
+	t.Run("foreign_key_definitions", func(t *testing.T) {
+		for _, ddl := range []string{
+			`CREATE TABLE public.node (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES node(id))`,
+			`CREATE TABLE public."ledger.account" (id INTEGER PRIMARY KEY)`,
+			`CREATE TABLE public."MixedEntry" ("KeyID" INTEGER, "select" INTEGER, "Parent ID" INTEGER, "a""b" INTEGER,
+				account_id INTEGER REFERENCES public."LEDGER.account"(id), PRIMARY KEY ("select", keyid),
+				FOREIGN KEY ("parent id", "a""b") REFERENCES public."MixedEntry"("select", keyid))`,
+		} {
+			_, err := seed.Exec(ctx, ddl)
+			require.NoError(t, err)
+		}
+
+		// SQLAlchemy reads the optional schema and table as separate, possibly quoted tokens.
+		const identifier = `(?:"(?:[^"]|"")+"|\w+)`
+		target := regexp.MustCompile(` REFERENCES (?:(` + identifier + `)\.)?(` + identifier + `)\(`)
+		for _, tc := range []struct {
+			name, child, schema, table, definition string
+			firstColumn                            int
+		}{
+			{"self_reference", "node", "", "node", `FOREIGN KEY (parent_id) REFERENCES node(id)`, 2},
+			{"dotted_table_default", "MixedEntry", "", "ledger.account", `FOREIGN KEY (account_id) REFERENCES "ledger.account"(id)`, 5},
+			{"dotted_table_public", "MixedEntry", "public", "ledger.account", `FOREIGN KEY (account_id) REFERENCES "ledger.account"(id)`, 5},
+			{"mixed_identifiers", "MixedEntry", "", "MixedEntry", `FOREIGN KEY ("Parent ID", "a""b") REFERENCES "MixedEntry"("select", "KeyID")`, 3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				filter := `pg_catalog.pg_table_is_visible(child.oid)`
+				args := []any{tc.child, tc.firstColumn}
+				if tc.schema != "" {
+					filter = `n.nspname = $3`
+					args = append(args, tc.schema)
+				}
+				var definition, referencedSchema string
+				err := seed.QueryRow(ctx, `SELECT pg_catalog.pg_get_constraintdef(c.oid, true), ref.nspname
+					FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class child ON child.oid = c.conrelid
+					JOIN pg_catalog.pg_namespace n ON n.oid = child.relnamespace
+					JOIN pg_catalog.pg_class parent ON parent.oid = c.confrelid
+					JOIN pg_catalog.pg_namespace ref ON ref.oid = parent.relnamespace
+					WHERE c.contype = 'f' AND child.relname = $1 AND c.conkey[1] = $2 AND `+filter, args...).Scan(&definition, &referencedSchema)
+				require.NoError(t, err)
+				require.Equal(t, tc.definition, definition)
+				m := target.FindStringSubmatch(definition)
+				require.Len(t, m, 3)
+				require.Empty(t, m[1]) // A visible target has no qualifier in the definition.
+				require.Equal(t, tc.table, strings.Trim(m[2], `"`))
+				require.Equal(t, "public", referencedSchema) // Used by SQLAlchemy for explicit schema="public".
+			})
+		}
 	})
 
 	t.Run("foreign_key_search_path", func(t *testing.T) {
