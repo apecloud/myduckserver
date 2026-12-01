@@ -89,10 +89,15 @@ var InternalMacros = []InternalMacro{
 	{
 		Schema: "pg_catalog",
 		Name:   "pg_get_constraintdef",
-		Definitions: []MacroDefinition{
-			{Params: []string{"constraint_oid"}, DDL: "(SELECT definition FROM (SELECT oid AS definition_oid, definition FROM __sys__.pg_constraint) defs WHERE definition_oid = constraint_oid)"},
-			{Params: []string{"constraint_oid", "pretty_bool"}, DDL: "(SELECT definition FROM (SELECT oid AS definition_oid, definition FROM __sys__.pg_constraint) defs WHERE definition_oid = constraint_oid)"},
-		},
+		// PostgreSQL omits the referenced schema when the target is visible.
+		// Match the FK clause after its column list, including quoted column names.
+		Definitions: []MacroDefinition{{Params: []string{"constraint_oid", "pretty_bool := false"}, DDL: `(
+    SELECT CASE WHEN referenced_schema IS NOT NULL AND __sys__.pg_table_is_visible(confrelid)
+        THEN regexp_replace(definition, '^(FOREIGN KEY \((?:"(?:[^"]|"")*"|[^")])*\) REFERENCES )'
+                            || regexp_escape(referenced_schema || '.'), '\1')
+        ELSE definition END
+    FROM (SELECT oid AS definition_oid, definition, confrelid, referenced_schema FROM __sys__.pg_constraint) defs
+    WHERE definition_oid = constraint_oid)`}},
 	},
 	{
 		Schema:       "pg_catalog",

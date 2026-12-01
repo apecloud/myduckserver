@@ -1,6 +1,7 @@
 package pgserver
 
 import (
+	"database/sql"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -237,4 +238,25 @@ func TestPGCatalogOrdinaryQueries(t *testing.T) {
 	} {
 		require.Equal(t, query, ConvertToSys(query))
 	}
+
+	t.Run("distinct_from", func(t *testing.T) {
+		db, err := sql.Open("duckdb", "")
+		require.NoError(t, err)
+		defer db.Close()
+		for _, tc := range []struct {
+			query string
+			want  bool
+		}{
+			{`SELECT 1 IS DISTINCT FROM 2, pg_class FROM (VALUES (7)) t(pg_class)`, true},
+			{`SELECT 1 IS NOT DISTINCT FROM pg_class, pg_class FROM (VALUES (7)) t(pg_class)`, false},
+		} {
+			converted := ConvertToSys(tc.query)
+			require.Equal(t, tc.query, converted)
+			var comparison bool
+			var column int
+			require.NoError(t, db.QueryRow(converted).Scan(&comparison, &column))
+			require.Equal(t, tc.want, comparison)
+			require.Equal(t, 7, column)
+		}
+	})
 }

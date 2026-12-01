@@ -340,7 +340,8 @@ func ConvertToSys(query string) string {
 	var literals []string
 	end := 0
 	from := []bool{false}
-	for _, tok := range scanner.Inspect(query) {
+	tokens := scanner.Inspect(query)
+	for i, tok := range tokens {
 		if tok.ID == lexbase.ERROR {
 			return query
 		}
@@ -354,7 +355,10 @@ func ConvertToSys(query string) string {
 		}
 		raw := strings.TrimRight(query[tok.Start:tok.End], " \t\r\n\f")
 		end = int(tok.Start) + len(raw)
-		if tok.ID == lexbase.SCONST || tok.ID == lexbase.BCONST || (tok.Quoted && !simpleQuotedName.MatchString(raw)) {
+		// The FROM in IS [NOT] DISTINCT FROM takes an operand, not a relation.
+		distinctFrom := tok.ID == lexbase.FROM && i >= 2 && tokens[i-1].ID == lexbase.DISTINCT &&
+			(tokens[i-2].ID == lexbase.IS || (i >= 3 && tokens[i-2].ID == lexbase.NOT && tokens[i-3].ID == lexbase.IS))
+		if distinctFrom || tok.ID == lexbase.SCONST || tok.ID == lexbase.BCONST || (tok.Quoted && !simpleQuotedName.MatchString(raw)) {
 			masked.WriteByte(0)
 			masked.WriteString(strconv.Itoa(len(literals)))
 			masked.WriteByte(0)

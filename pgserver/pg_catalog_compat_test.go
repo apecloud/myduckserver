@@ -117,6 +117,26 @@ ORDER BY result.table_name, result.pk_name, result.key_seq`)
 	}
 }
 
+func TestPGCatalogMemoryNamespace(t *testing.T) {
+	env := testutil.NewTestEnv()
+	env.ExtraArgs = []string{"--default-db=memory"}
+	require.NoError(t, testutil.StartDuckSqlServer(t, testutil.CreateTestDir(t), nil, env))
+	defer testutil.StopDuckSqlServer(t, env.DuckProcess)
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, "postgresql://postgres@127.0.0.1:"+strconv.Itoa(env.DuckPgPort)+"/postgres")
+	require.NoError(t, err)
+	defer conn.Close(ctx)
+
+	var db string
+	var public, sample int
+	err = conn.QueryRow(ctx, `SELECT current_database(), count(*) FILTER (WHERE nspname='public'),
+		count(*) FILTER (WHERE nspname='test_schema') FROM pg_catalog.pg_namespace`).Scan(&db, &public, &sample)
+	require.NoError(t, err)
+	require.Equal(t, "memory", db)
+	require.Equal(t, 1, public)
+	require.Zero(t, sample)
+}
+
 // Test the two wire paths with the projections, operators and array expansion
 // used by SQLAlchemy 2.1.9 and pgJDBC 42.7.15.
 func TestPGCatalogDriverReflection(t *testing.T) {
@@ -223,17 +243,19 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 				require.NoError(t, rows.Err())
 				require.Equal(t, expected, fields)
 			}
-			var source, target, name, definition string
-			err = conn.QueryRow(ctx, `SELECT fa.attname, pc.relname, pa.attname, pg_catalog.pg_get_constraintdef(con.oid,true)
+			var source, target, targetSchema, name, definition string
+			err = conn.QueryRow(ctx, `SELECT fa.attname, pc.relname, nsp_ref.nspname, pa.attname, pg_catalog.pg_get_constraintdef(con.oid,true)
 				FROM pg_catalog.pg_constraint con
 				JOIN pg_catalog.pg_class fc ON fc.oid=con.conrelid JOIN pg_catalog.pg_class pc ON pc.oid=con.confrelid
+				JOIN pg_catalog.pg_namespace nsp_ref ON pc.relnamespace=nsp_ref.oid
 				JOIN pg_catalog.pg_attribute fa ON fa.attrelid=fc.oid AND fa.attnum=con.conkey[1]
 				JOIN pg_catalog.pg_attribute pa ON pa.attrelid=pc.oid AND pa.attnum=con.confkey[1]
 				JOIN pg_catalog.pg_class pi ON pi.oid=con.conindid AND pi.relkind='i'
-				WHERE fc.relname=$1 AND con.contype='f'`, "mydu4_entry").Scan(&source, &target, &name, &definition)
+				WHERE fc.relname=$1 AND con.contype='f'`, "mydu4_entry").Scan(&source, &target, &targetSchema, &name, &definition)
 			require.NoError(t, err)
 			require.Equal(t, []string{"account_id", "mydu4_account", "id"}, []string{source, target, name})
-			require.Contains(t, definition, "REFERENCES")
+			require.Equal(t, "public", targetSchema) // SQLAlchemy uses this for explicit-schema reflection.
+			require.Equal(t, "FOREIGN KEY (account_id) REFERENCES mydu4_account(id)", definition)
 			var index string
 			var attnum int
 			var unique bool
@@ -246,12 +268,37 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 			require.Equal(t, "booked", name)
 			require.Equal(t, 4, attnum)
 			require.False(t, unique)
+
+			t.Run("sqlalchemy_get_indexes", func(t *testing.T) {
+				var tableOID int64
+				err := conn.QueryRow(ctx, `SELECT c.oid FROM pg_catalog.pg_class c
+					JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+					WHERE n.nspname='public' AND c.relname='mydu4_entry'`).Scan(&tableOID)
+				require.NoError(t, err)
+				rows, err := conn.Query(ctx, sqlalchemyIndexesSQL, tableOID)
+				require.NoError(t, err)
+				defer rows.Close()
+				require.True(t, rows.Next())
+				field := rows.FieldDescriptions()[5]
+				require.Equal(t, "indoption", field.Name)
+				require.Equal(t, uint32(25), field.DataTypeOID) // PG text
+				var name, options string
+				var unique bool
+				var columns []string
+				require.NoError(t, rows.Scan(nil, &name, &unique, nil, nil, &options, nil, nil, nil, nil, nil, &columns, nil, nil))
+				require.Equal(t, "mydu4_entry_booked_idx", name)
+				require.False(t, unique)
+				require.Equal(t, "0", options) // SQLAlchemy expects int2vector text.
+				require.Equal(t, []string{"booked"}, columns)
+				require.False(t, rows.Next())
+				require.NoError(t, rows.Err())
+			})
 		})
 	}
 
 	t.Run("remaining_type_oids", func(t *testing.T) {
 		_, err := seed.Exec(ctx, `CREATE TABLE public.mydu4_types (s SMALLINT, r REAL, d DOUBLE PRECISION,
-			z TIMESTAMPTZ, b BYTEA, j JSON, fallback UUID)`)
+			z TIMESTAMPTZ, b BYTEA, j JSON, fallback UUID, amount DECIMAL(12,2), amounts DECIMAL(12,2)[])`)
 		require.NoError(t, err)
 		rows, err := seed.Query(ctx, `SELECT a.atttypid, a.atttypmod, pg_catalog.format_type(a.atttypid, a.atttypmod)
 			FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
@@ -267,7 +314,27 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 		require.Equal(t, []pgType{
 			{21, -1, "smallint"}, {700, -1, "real"}, {701, -1, "double precision"}, {1184, -1, "timestamp with time zone"},
 			{17, -1, "bytea"}, {114, -1, "json"}, {25, -1, "text"},
+			{1700, (12<<16 | 2) + 4, "numeric(12,2)"}, {25, -1, "text"},
 		}, types)
+	})
+
+	t.Run("foreign_key_search_path", func(t *testing.T) {
+		_, err := seed.Exec(ctx, `CREATE SCHEMA fk_other`)
+		require.NoError(t, err)
+		for _, tc := range []struct{ use, target string }{
+			{"USE public", "mydu4_account"},
+			{"USE fk_other", "public.mydu4_account"},
+		} {
+			_, err := seed.Exec(ctx, tc.use)
+			require.NoError(t, err)
+			var plain, pretty string
+			err = seed.QueryRow(ctx, `SELECT pg_catalog.pg_get_constraintdef(c.oid), pg_catalog.pg_get_constraintdef(c.oid,true)
+				FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_class child ON child.oid=c.conrelid
+				WHERE child.relname='mydu4_entry' AND c.contype='f'`).Scan(&plain, &pretty)
+			require.NoError(t, err)
+			require.Equal(t, "FOREIGN KEY (account_id) REFERENCES "+tc.target+"(id)", pretty)
+			require.Equal(t, pretty, plain)
+		}
 	})
 }
 
@@ -316,3 +383,34 @@ WHERE pg_catalog.pg_class.relkind = ANY (ARRAY['r', 'p', 'f', 'v', 'm'])
       AND pg_catalog.pg_namespace.nspname = $1
       AND pg_catalog.pg_class.relname IN ($2)
 ORDER BY pg_catalog.pg_class.relname, pg_catalog.pg_attribute.attnum`
+
+// Captured SQLAlchemy 2.1.9 get_indexes query, parameterized by table OID.
+const sqlalchemyIndexesSQL = `SELECT pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname,
+    pg_catalog.pg_index.indisunique, pg_catalog.pg_index.indisvalid,
+    pg_catalog.pg_constraint.conrelid IS NOT NULL AS has_constraint,
+    pg_catalog.pg_index.indoption, pg_catalog.pg_class.reloptions, pg_catalog.pg_class.relam,
+    CASE WHEN (pg_catalog.pg_index.indpred IS NOT NULL) THEN pg_catalog.pg_get_expr(pg_catalog.pg_index.indpred, pg_catalog.pg_index.indrelid) END AS filter_definition,
+    pg_catalog.pg_index.indnkeyatts, pg_catalog.pg_index.indnullsnotdistinct,
+    idx_cols.elements, idx_cols.elements_is_expr, idx_cols.elements_opclass
+FROM pg_catalog.pg_index JOIN pg_catalog.pg_class ON pg_catalog.pg_index.indexrelid = pg_catalog.pg_class.oid
+LEFT OUTER JOIN (SELECT idx_attr.indexrelid AS indexrelid, min(idx_attr.indrelid) AS min_1,
+    array_agg(idx_attr.element ORDER BY idx_attr.ord) AS elements,
+    array_agg(idx_attr.is_expr ORDER BY idx_attr.ord) AS elements_is_expr,
+    array_agg(idx_attr.att_opclass ORDER BY idx_attr.ord) AS elements_opclass
+FROM (SELECT idx.indexrelid AS indexrelid, idx.indrelid AS indrelid, idx.ord AS ord,
+    CASE WHEN (idx.attnum = 0) THEN pg_catalog.pg_get_indexdef(idx.indexrelid, idx.ord + 1, true) ELSE CAST(pg_catalog.pg_attribute.attname AS TEXT) END AS element,
+    idx.attnum = 0 AS is_expr, CAST(idx.att_opclass AS BIGINT) AS att_opclass
+FROM (SELECT pg_catalog.pg_index.indexrelid AS indexrelid, pg_catalog.pg_index.indrelid AS indrelid,
+    unnest(pg_catalog.pg_index.indkey) AS attnum,
+    unnest(pg_catalog.pg_index.indclass) AS att_opclass, generate_subscripts(pg_catalog.pg_index.indkey, 1) AS ord
+FROM pg_catalog.pg_index
+WHERE NOT pg_catalog.pg_index.indisprimary
+    AND pg_catalog.pg_index.indrelid IN ($1)) AS idx
+LEFT OUTER JOIN pg_catalog.pg_attribute ON pg_catalog.pg_attribute.attnum = idx.attnum
+    AND pg_catalog.pg_attribute.attrelid = idx.indrelid
+WHERE idx.indrelid IN ($1)) AS idx_attr GROUP BY idx_attr.indexrelid) AS idx_cols ON pg_catalog.pg_index.indexrelid = idx_cols.indexrelid
+LEFT OUTER JOIN pg_catalog.pg_constraint ON pg_catalog.pg_index.indrelid = pg_catalog.pg_constraint.conrelid
+    AND pg_catalog.pg_index.indexrelid = pg_catalog.pg_constraint.conindid
+    AND pg_catalog.pg_constraint.contype = ANY (ARRAY['p', 'u', 'x'])
+WHERE pg_catalog.pg_index.indrelid IN ($1) AND NOT pg_catalog.pg_index.indisprimary
+ORDER BY pg_catalog.pg_index.indrelid, pg_catalog.pg_class.relname`

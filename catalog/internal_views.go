@@ -53,7 +53,7 @@ WHERE
 		// Sample namespaces from the original catalog dump may not exist locally.
 		DDL: `WITH live AS (
     SELECT DISTINCT schema_name FROM information_schema.schemata
-    WHERE catalog_name NOT IN ('system', 'temp', 'memory')
+    WHERE (catalog_name = current_database() OR catalog_name NOT IN ('system', 'temp', 'memory'))
       AND schema_name NOT IN ('__sys__', 'mysql', 'performance_schema', 'main')
 )
 SELECT oid, nspname, nspowner, nspacl FROM __sys__.pg_namespace_catalog
@@ -94,7 +94,7 @@ SELECT c.oid, c.constraint_name AS conname, n.oid AS connamespace,
     CASE WHEN pk.oid IS NOT NULL THEN
         list_transform(c.referenced_column_names, lambda col: list_position(cols.names, lower(col))::SMALLINT) END AS confkey,
     NULL AS conpfeqop, NULL AS conppeqop, NULL AS conffeqop, NULL AS conexclop,
-    c.expression AS conbin, c.constraint_text AS definition, c.constraint_column_names AS key_names
+    c.expression AS conbin, c.constraint_text AS definition, c.constraint_column_names AS key_names, pk.schema_name AS referenced_schema
 FROM keys c JOIN __sys__.pg_namespace n ON n.nspname = c.schema_name
 LEFT JOIN referenced_keys pk ON pk.database_oid = c.database_oid AND pk.schema_oid = c.schema_oid
     AND lower(pk.table_name) = lower(c.referenced_table)
@@ -336,7 +336,7 @@ WHERE live.rn = 1`,
 		// Live columns for user tables so JDBC getPrimaryKeys can join
 		// pg_class.oid to attrelid. Seeded dumps do not contain app tables.
 		DDL: `SELECT c.table_oid AS attrelid, c.column_name AS attname,
-    CASE WHEN c.data_type LIKE 'DECIMAL%' THEN 1700 ELSE
+    CASE WHEN c.data_type LIKE 'DECIMAL(%)' THEN 1700 ELSE
       CASE c.data_type WHEN 'INTEGER' THEN 23 WHEN 'BIGINT' THEN 20 WHEN 'SMALLINT' THEN 21
         WHEN 'BOOLEAN' THEN 16 WHEN 'VARCHAR' THEN 1043 WHEN 'DATE' THEN 1082
         WHEN 'TIMESTAMP' THEN 1114 WHEN 'TIMESTAMP WITH TIME ZONE' THEN 1184
@@ -347,7 +347,7 @@ WHERE live.rn = 1`,
         WHEN 'BOOLEAN' THEN 1 WHEN 'DATE' THEN 4 WHEN 'TIMESTAMP' THEN 8
         WHEN 'TIMESTAMP WITH TIME ZONE' THEN 8 WHEN 'DOUBLE' THEN 8 WHEN 'FLOAT' THEN 4 ELSE -1 END::SMALLINT AS attlen,
     c.column_index::SMALLINT AS attnum, 0 AS attndims, -1 AS attcacheoff,
-    CASE WHEN c.data_type LIKE 'DECIMAL%' THEN ((c.numeric_precision << 16) | c.numeric_scale) + 4
+    CASE WHEN c.data_type LIKE 'DECIMAL(%)' THEN ((c.numeric_precision << 16) | c.numeric_scale) + 4
         ELSE -1 END AS atttypmod,
     true AS attbyval, 'i' AS attalign, 'p' AS attstorage, '' AS attcompression,
     NOT c.is_nullable AS attnotnull, c.column_default IS NOT NULL AS atthasdef, false AS atthasmissing,
