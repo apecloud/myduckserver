@@ -465,6 +465,8 @@ func useMySQLCompatibilityVersionExpectations(t *testing.T) {
 		`select log2(i) from mytable order by i`: {{0.0}, {1.0}, {1.584962500721156}},
 		// MySQL 8.4 returns a signed integer for MOD on a signed BIGINT column.
 		`SELECT MOD(i, 2) from mytable order by i limit 1`: {{int64(1)}},
+		// MySQL reports ASCII on VARCHAR as a signed LONGLONG.
+		`SELECT ASCII(s) from mytable order by i limit 1`: {{int64(102)}},
 	})
 	t.Cleanup(func() {
 		for _, override := range applied {
