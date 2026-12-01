@@ -1,0 +1,75 @@
+package catalog
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"testing"
+
+	"github.com/apecloud/myduckserver/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMySQLAlterTableCollation(t *testing.T) {
+	env := testutil.NewTestEnv()
+	dir := testutil.CreateTestDir(t)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
+	require.NoError(t, testutil.StartDuckSqlServer(t, dir, nil, env))
+	t.Cleanup(func() {
+		require.NoError(t, env.MyDuckServer.Close())
+		testutil.StopDuckSqlServer(t, env.DuckProcess)
+	})
+	ctx := context.Background()
+	owner, err := env.MyDuckServer.Conn(ctx)
+	require.NoError(t, err)
+	defer owner.Close()
+	observer, err := env.MyDuckServer.Conn(ctx)
+	require.NoError(t, err)
+	defer observer.Close()
+	exec := func(t *testing.T, conn *sql.Conn, query string) {
+		t.Helper()
+		_, err := conn.ExecContext(ctx, query)
+		require.NoError(t, err, query)
+	}
+	exec(t, owner, "CREATE DATABASE collation84")
+	exec(t, owner, "USE collation84")
+	exec(t, observer, "USE collation84")
+
+	t.Run("reject conversion before changing metadata", func(t *testing.T) {
+		exec(t, owner, "CREATE TABLE items (v VARCHAR(16), e ENUM('a') COLLATE utf8mb4_bin) COLLATE utf8mb4_general_ci")
+		before := showCreateCollationTable(t, owner, "items")
+		_, err := owner.ExecContext(ctx, "ALTER TABLE items CONVERT /* charset conversion */ TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+		assert.ErrorContains(t, err, "CONVERT TO CHARACTER SET")
+		assert.Equal(t, before, showCreateCollationTable(t, owner, "items"))
+
+		stmt, err := owner.PrepareContext(ctx, "ALTER TABLE items CONVERT TO CHARACTER SET latin1")
+		if err == nil {
+			defer stmt.Close()
+			_, err = stmt.ExecContext(ctx)
+		}
+		assert.ErrorContains(t, err, "CONVERT TO CHARACTER SET")
+		assert.Equal(t, before, showCreateCollationTable(t, owner, "items"))
+
+	})
+
+	t.Run("session temporary table shadows persistent table", func(t *testing.T) {
+		exec(t, owner, "CREATE TEMPORARY TABLE shadowed (session_v VARCHAR(20)) COLLATE utf8mb4_general_ci")
+		exec(t, observer, "CREATE TABLE shadowed (stored_v VARCHAR(12) PRIMARY KEY) COLLATE utf8mb4_unicode_ci")
+		stored := showCreateCollationTable(t, observer, "shadowed")
+		exec(t, owner, "ALTER TABLE shadowed COLLATE utf8mb4_bin")
+		visible := showCreateCollationTable(t, owner, "shadowed")
+		assert.Contains(t, visible, "`session_v` varchar(20) COLLATE utf8mb4_general_ci")
+		assert.Contains(t, visible, "DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+		assert.NotContains(t, visible, "stored_v")
+		assert.NotContains(t, visible, "PRIMARY KEY")
+		assert.Equal(t, stored, showCreateCollationTable(t, observer, "shadowed"))
+	})
+}
+
+func showCreateCollationTable(t *testing.T, conn *sql.Conn, table string) string {
+	t.Helper()
+	var name, ddl string
+	require.NoError(t, conn.QueryRowContext(context.Background(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
+	return ddl
+}
