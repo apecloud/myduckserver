@@ -57,6 +57,8 @@ var (
 	address       = "0.0.0.0"
 	port          = 3306
 	socket        string
+	mysqlTLSCert  string
+	mysqlTLSKey   string
 	defaultDb     = "myduck"
 	dataDirectory = "."
 	logLevel      = int(logrus.InfoLevel)
@@ -155,6 +157,8 @@ func init() {
 
 	flag.StringVar(&address, "address", address, "The address to bind to.")
 	flag.IntVar(&port, "port", port, "The port to bind to.")
+	flag.StringVar(&mysqlTLSCert, "mysql-tls-cert", "", "PEM server certificate for MySQL TLS (use with -mysql-tls-key).")
+	flag.StringVar(&mysqlTLSKey, "mysql-tls-key", "", "PEM private key for MySQL TLS (use with -mysql-tls-cert).")
 	flag.StringVar(&socket, "socket", socket, "The Unix domain socket to bind to.")
 	flag.StringVar(&dataDirectory, "datadir", dataDirectory, "The directory to store the database.")
 	flag.StringVar(&defaultDb, "default-db", defaultDb, "The default database name to use.")
@@ -259,7 +263,6 @@ func main() {
 	})
 	defer func() { _ = finalize() }()
 	engine.Analyzer.Catalog.RegisterFunction(sql.NewContext(context.Background()), myfunc.ExtraBuiltIns...)
-	engine.Analyzer.Catalog.MySQLDb.SetPlugins(plugin.AuthPlugins)
 
 	if err := setPersister(provider, engine, "root", superuserPassword); err != nil {
 		logrus.Fatalln("Failed to set the persister:", err)
@@ -275,10 +278,16 @@ func main() {
 		}
 	}
 
+	tlsConfig, err := plugin.TLSConfig(mysqlTLSCert, mysqlTLSKey)
+	if err != nil {
+		logrus.WithError(err).Fatalln("Failed to configure MySQL TLS")
+	}
 	serverConfig := server.Config{
-		Protocol: "tcp",
-		Address:  fmt.Sprintf("%s:%d", address, port),
-		Socket:   socket,
+		TLSConfig:               tlsConfig,
+		Protocol:                "tcp",
+		Address:                 fmt.Sprintf("%s:%d", address, port),
+		Socket:                  socket,
+		ProtocolListenerFactory: plugin.NewListener,
 	}
 	var myServer *server.Server
 	myServer, err = server.NewServerWithHandler(

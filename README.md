@@ -111,7 +111,7 @@ mysql -h127.0.0.1 -P13306 -uroot
 ```
 
 > [!NOTE]
-> MySQL CLI clients version 9.0 and above are not yet supported on macOS. Consider `brew install mysql-client@8.4`.
+> Homebrew MySQL 9 and 8.4 clients can connect on macOS with their default TLS settings.
 
 #### Connecting via PostgreSQL client
 
