@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/apecloud/myduckserver/configuration"
 	"github.com/sirupsen/logrus"
 
 	sqle "github.com/dolthub/go-mysql-server"
@@ -93,6 +94,10 @@ func newMyBinlogReplicaController() *myBinlogReplicaController {
 func (d *myBinlogReplicaController) StartReplica(ctx *sql.Context) error {
 	d.operationMutex.Lock()
 	defer d.operationMutex.Unlock()
+
+	if p, ok := d.engine.Analyzer.Catalog.DbProvider.(interface{ DuckLakeEnabled() bool }); ok && p.DuckLakeEnabled() {
+		return configuration.ErrDuckLakeReplication
+	}
 
 	// START REPLICA may be called multiple times, but if replication is already running,
 	// it will log a warning and not start up new threads.

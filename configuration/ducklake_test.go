@@ -1,9 +1,22 @@
 package configuration
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+func TestDuckLakeReplicaSetupMode(t *testing.T) {
+	t.Setenv("SETUP_MODE", "REPLICA")
+	t.Setenv(DuckLakeEnabledEnv, "true")
+	if _, err := LoadDuckLakeConfig(); !errors.Is(err, ErrDuckLakeReplication) {
+		t.Fatal("expected replica setup to fail before resolving DuckLake credentials")
+	}
+	t.Setenv(DuckLakeEnabledEnv, "false")
+	if _, err := LoadDuckLakeConfig(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestDuckLakeConfigDefaultOffAndRedacted(t *testing.T) {
 	cfg, err := (DuckLakeConfig{}).Normalize()

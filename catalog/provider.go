@@ -1093,18 +1093,22 @@ func (prov *DatabaseProvider) duckLakeGenerationPoisonError() error {
 // Provider-owned rollback cleanup and recovery carry explicit context markers
 // and may continue on their already-reserved generation.
 func (prov *DatabaseProvider) duckLakeConnectionAdmissionError(ctx context.Context) error {
-	if prov == nil || !prov.duckLakeObjectStorageEnabled() {
-		return nil
+	if prov.duckLakeObjectStorageEnabled() {
+		prov.duckLakeTxnMu.Lock()
+		defer prov.duckLakeTxnMu.Unlock()
+		if poisonErr := prov.duckLakeGenerationPoisonErrorLocked(); poisonErr != nil {
+			return poisonErr
+		}
+		origin := mycontext.QueryOrigin(ctx)
+		cleanupOwner := duckLakeCleanupLeaseHeld(ctx) && origin == mycontext.MaintenanceQueryOrigin
+		if prov.duckLakeCleanupActive && !cleanupOwner && origin != mycontext.RecoveryQueryOrigin {
+			return errDuckLakeGenerationTransition
+		}
 	}
-	prov.duckLakeTxnMu.Lock()
-	defer prov.duckLakeTxnMu.Unlock()
-	if poisonErr := prov.duckLakeGenerationPoisonErrorLocked(); poisonErr != nil {
-		return poisonErr
-	}
-	origin := mycontext.QueryOrigin(ctx)
-	cleanupOwner := duckLakeCleanupLeaseHeld(ctx) && origin == mycontext.MaintenanceQueryOrigin
-	if prov.duckLakeCleanupActive && !cleanupOwner && origin != mycontext.RecoveryQueryOrigin {
-		return errDuckLakeGenerationTransition
+	// The caller receives a raw connection or transaction. Skipping the
+	// initializer cannot isolate it from an instance-wide service secret.
+	if prov.DuckLakeEnabled() && mycontext.IsReplicationQuery(ctx) {
+		return configuration.ErrDuckLakeReplication
 	}
 	return nil
 }

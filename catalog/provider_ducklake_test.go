@@ -27,6 +27,13 @@ type poolBindingTestSession struct {
 	id   uint32
 }
 
+// NewDuckLakeTestProvider supplies the real pool without platform-specific
+// extensions to external tests of consumers of the catalog.
+func NewDuckLakeTestProvider(t *testing.T) *DatabaseProvider {
+	provider, _ := newDuckLakeOperationPoolProvider(t)
+	return provider
+}
+
 var _ adapter.ConnectionHolder = (*poolBindingTestSession)(nil)
 var _ adapter.TransactionBindingHolder = (*poolBindingTestSession)(nil)
 
@@ -104,6 +111,42 @@ func TestInitializeStorageRejectsOnlyMissingStorageForEligibleOrigin(t *testing.
 		context.Background(), mycontext.PostgresReplicationQueryOrigin,
 	)))
 	require.Error(t, provider.InitializeStorage(mycontext.WithMaintenanceQuery(context.Background())))
+}
+
+func TestDuckLakeReplicaConnectionAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lake *duckLakeRuntime
+	}{
+		{"enabled", &duckLakeRuntime{}},
+		{"disabled", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := &DatabaseProvider{defaultCatalogName: "memory", duckLake: tc.lake}
+			require.NoError(t, prov.openStorage(false))
+			t.Cleanup(func() { require.NoError(t, prov.Close()) })
+
+			for name, origin := range map[string]mycontext.QueryOriginKind{
+				"mysql":    mycontext.MySQLReplicationQueryOrigin,
+				"postgres": mycontext.PostgresReplicationQueryOrigin,
+			} {
+				t.Run(name, func(t *testing.T) {
+					ctx := mycontext.WithQueryOrigin(context.Background(), origin)
+					conn, err := prov.Pool().GetConn(ctx, 1)
+					if tc.lake != nil {
+						require.ErrorContains(t, err, "replication")
+						require.Nil(t, conn)
+						return
+					}
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, "CREATE OR REPLACE TEMP TABLE replica_write (n INT)")
+					require.NoError(t, err)
+					_, err = conn.ExecContext(ctx, "INSERT INTO replica_write VALUES (1)")
+					require.NoError(t, err)
+				})
+			}
+		})
+	}
 }
 
 func TestDuckDBStringLiteralRoundTripsQuotesAndBackslashes(t *testing.T) {

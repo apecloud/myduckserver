@@ -128,8 +128,12 @@ func (h *ConnectionHandler) executeBackup(backupConfig *BackupConfig) (string, e
 		return "", fmt.Errorf("backup finished: %s, but failed to restart server: %w", msg, err)
 	}
 
-	if err = startAllReplication(replicationCtx); err != nil {
-		return "", fmt.Errorf("backup finished: %s, but failed to start replication: %w", msg, err)
+	// A DuckLake server cannot have running replicas. Leave its dormant
+	// subscriptions disabled after the backup.
+	if !h.server.Provider.DuckLakeEnabled() {
+		if err = startAllReplication(replicationCtx); err != nil {
+			return "", fmt.Errorf("backup finished: %s, but failed to start replication: %w", msg, err)
+		}
 	}
 
 	return msg, nil

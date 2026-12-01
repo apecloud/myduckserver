@@ -207,6 +207,9 @@ func main() {
 
 	logrus.SetLevel(logrus.Level(logLevel))
 
+	if _, err := configuration.DuckLakeEnabledForSetup(); err != nil {
+		logrus.Fatalln("Failed to load DuckLake service configuration:", err)
+	}
 	ensureSQLTranslate()
 
 	executeRestoreIfNeeded()
@@ -263,7 +266,14 @@ func main() {
 	}
 
 	replica.RegisterReplicaOptions(&replicaOptions)
-	replica.RegisterReplicaController(provider, engine, builder)
+	if err := replica.RegisterReplicaController(provider, engine, builder); err != nil {
+		logrus.WithError(err).Fatalln("Failed to initialize MySQL replication")
+	}
+	if provider.DuckLakeEnabled() && postgresPort > 0 {
+		if err := logrepl.CheckDuckLakeSubscriptions(context.Background(), provider.Storage()); err != nil {
+			logrus.WithError(err).Fatalln("Failed to initialize PostgreSQL replication")
+		}
+	}
 
 	serverConfig := server.Config{
 		Protocol: "tcp",
@@ -307,9 +317,10 @@ func main() {
 		}
 
 		// Check if there is a replication subscription and start replication if there is.
-		err = logrepl.UpdateSubscriptions(postgresServer.NewInternalCtx())
-		if err != nil {
-			logrus.WithError(err).Warnln("Failed to update subscriptions")
+		if !provider.DuckLakeEnabled() {
+			if err := logrepl.UpdateSubscriptions(postgresServer.NewInternalCtx()); err != nil {
+				logrus.WithError(err).Warnln("Failed to update subscriptions")
+			}
 		}
 
 		// Load the configuration for the Postgres server.

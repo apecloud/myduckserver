@@ -29,7 +29,7 @@ func RejectSensitiveSQL(query string) error {
 // quoted identifiers, dollar-quoted strings, and multi-statements must all be
 // handled consistently at the protocol boundary.
 func IsSensitiveSQL(query string) bool {
-	for _, statement := range splitSQLStatements(query) {
+	for _, statement := range splitSQLStatements(query, nil, false) {
 		if sensitiveStatement(statement) {
 			return true
 		}
@@ -45,7 +45,10 @@ const RedactedSensitiveSQL = "[redacted service-managed SQL]"
 // statement before they can reject it. Non-sensitive text is returned as-is;
 // sensitive text is replaced wholesale so no literal can reach a log field.
 func RedactSensitiveSQL(query string) string {
-	if IsSensitiveSQL(query) || isLegacyObjectStorageSQL(query) {
+	// BACKUP/RESTORE text can reach audit before the session's string
+	// escaping mode is known. Redact if either interpretation finds it.
+	if IsSensitiveSQL(query) || isLegacyObjectStorageSQL(query, false) ||
+		(strings.ContainsRune(query, '\\') && isLegacyObjectStorageSQL(query, true)) {
 		return RedactedSensitiveSQL
 	}
 	return query
@@ -57,7 +60,7 @@ type sqlToken struct {
 	string bool
 }
 
-func splitSQLStatements(query string) [][]sqlToken {
+func splitSQLStatements(query string, redactExecutable *bool, mysqlBackslashEscapes bool) [][]sqlToken {
 	var statements [][]sqlToken
 	current := make([]sqlToken, 0, 16)
 	flush := func() {
@@ -98,8 +101,11 @@ func splitSQLStatements(query string) [][]sqlToken {
 				end += i + 3
 				body := query[i+3 : end]
 				body = stripMySQLExecutableVersion(body)
-				embeddedStatements := splitSQLStatements(body)
+				embeddedStatements := splitSQLStatements(body, redactExecutable, mysqlBackslashEscapes)
 				for n, embedded := range embeddedStatements {
+					if redactExecutable != nil && executableStorageCommand(embedded) {
+						*redactExecutable = true
+					}
 					if sensitiveStatement(embedded) {
 						// Keep a marker when the embedded statement itself is
 						// service-managed. The surrounding statement may begin with
@@ -118,7 +124,7 @@ func splitSQLStatements(query string) [][]sqlToken {
 			}
 			i = skipBlockComment(query, i)
 		case r == '\'' || r == '"' || r == '`':
-			tok, next := scanQuoted(query, i, byte(r))
+			tok, next := scanQuoted(query, i, byte(r), mysqlBackslashEscapes)
 			current = append(current, tok)
 			i = next
 		case r == '$':
@@ -200,10 +206,15 @@ func stripMySQLExecutableVersion(body string) string {
 	return body
 }
 
-func scanQuoted(query string, start int, quote byte) (sqlToken, int) {
+func scanQuoted(query string, start int, quote byte, mysqlBackslashEscapes bool) (sqlToken, int) {
 	var b strings.Builder
 	for i := start + 1; i < len(query); i++ {
 		c := query[i]
+		if mysqlBackslashEscapes && quote != '`' && c == '\\' && i+1 < len(query) {
+			i++
+			b.WriteByte(query[i])
+			continue
+		}
 		if c == quote {
 			if i+1 < len(query) && query[i+1] == quote {
 				b.WriteByte(quote)
@@ -214,11 +225,6 @@ func scanQuoted(query string, start int, quote byte) (sqlToken, int) {
 		}
 		b.WriteByte(c)
 	}
-	// Standard-conforming PostgreSQL strings treat a backslash as ordinary
-	// text. Do not consume the following quote as a backslash escape here: the
-	// same input is also accepted by MySQL, but swallowing that quote could hide
-	// a second statement containing a service credential operation. The gate is
-	// intentionally conservative at this dialect boundary.
 	// Unterminated literals are still represented as a token; a conservative
 	// rejection is preferable if they contain a service-control keyword.
 	return sqlToken{text: b.String(), quoted: quote != '\'', string: quote == '\''}, len(query)
@@ -568,8 +574,14 @@ func sensitiveAlterOrDropStatement(tokens []sqlToken, words []string) bool {
 	return false
 }
 
-func isLegacyObjectStorageSQL(query string) bool {
-	statements := splitSQLStatements(query)
+func isLegacyObjectStorageSQL(query string, mysqlBackslashEscapes bool) bool {
+	// Record storage verbs before the lexer folds the executable comment
+	// into its surrounding statement. This signal is used only for audit.
+	var redactExecutable bool
+	statements := splitSQLStatements(query, &redactExecutable, mysqlBackslashEscapes)
+	if redactExecutable {
+		return true
+	}
 	for _, tokens := range statements {
 		if len(tokens) == 0 {
 			continue
@@ -579,6 +591,16 @@ func isLegacyObjectStorageSQL(query string) bool {
 			words = append(words, tokenLower(token))
 		}
 		if isLegacyObjectStorageStatement(words[0], tokens, words) {
+			return true
+		}
+	}
+	return false
+}
+
+func executableStorageCommand(tokens []sqlToken) bool {
+	for i, token := range tokens {
+		if keywordToken(token, "backup", "restore") &&
+			(i == 0 || i+1 < len(tokens) && keywordToken(tokens[i+1], "database")) {
 			return true
 		}
 	}
