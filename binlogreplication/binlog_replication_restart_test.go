@@ -15,7 +15,9 @@
 package binlogreplication
 
 import (
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -116,12 +118,7 @@ func TestBinlogReplicationServerRestart(t *testing.T) {
 	testutil.StopDuckSqlServer(t, duckProcess)
 	time.Sleep(1000 * time.Millisecond)
 
-	var err error
-	testEnv := testutil.NewTestEnv()
-	setupTestEnv(testEnv)
-	err = testutil.StartDuckSqlServer(t, testDir, nil, testEnv)
-	require.NoError(t, err)
-	loadEnvFromTestEnv(testEnv)
+	startExistingReplica(t)
 
 	// Check replication status on the replica and assert configuration persisted
 	status := showReplicaStatus(t)
@@ -173,4 +170,53 @@ func TestBinlogReplicationServerRestart(t *testing.T) {
 	require.NotEmpty(t, positionAfterStart)
 	require.NotEqual(t, positionBeforeRestart, positionAfterStart)
 	require.Equal(t, snapshotRestartTable(t, primaryDatabase), snapshotRestartTable(t, replicaDatabase))
+}
+
+func startExistingReplica(t *testing.T) {
+	t.Helper()
+	env := testutil.NewTestEnv()
+	setupTestEnv(env)
+	require.NoError(t, testutil.StartDuckSqlServer(t, testDir, nil, env))
+	loadEnvFromTestEnv(env)
+}
+
+func TestBinlogReplicationFilterSurvivesRestart(t *testing.T) {
+	defer teardown(t)
+	startSqlServersWithSystemVars(t, duckReplicaSystemVars)
+	startReplicationAndCreateTestDb(t, mySqlPort)
+	primaryDatabase.MustExec("CREATE TABLE db01.ignored (id INT PRIMARY KEY)")
+	primaryDatabase.MustExec("CREATE TABLE db01.witness (id INT PRIMARY KEY)")
+	waitForReplicaToCatchUp(t)
+	replicaDatabase.MustExec("CHANGE REPLICATION FILTER REPLICATE_IGNORE_TABLE=(db01.ignored)")
+	require.Equal(t, "db01.ignored", showReplicaStatus(t)["Replicate_Ignore_Table"])
+	primaryDatabase.MustExec("INSERT INTO db01.ignored VALUES (101)")
+	primaryDatabase.MustExec("INSERT INTO db01.witness VALUES (101)")
+	waitForReplicaToCatchUp(t)
+	requireReplicaResults(t, "SELECT id FROM db01.ignored", [][]any{})
+	requireReplicaResults(t, "SELECT id FROM db01.witness", [][]any{{"101"}})
+
+	// The helper may run the server through 'go run'. Signal its process group
+	// and wait for MyDuck itself to close the data directory before reopening.
+	group, err := os.FindProcess(-duckProcess.Pid)
+	require.NoError(t, err)
+	require.NoError(t, group.Signal(syscall.SIGTERM))
+	require.Eventually(t, func() bool {
+		log, err := os.ReadFile(duckLogFilePath)
+		return err == nil && strings.Contains(string(log), "Database provider closed")
+	}, 30*time.Second, 50*time.Millisecond)
+	_, err = duckProcess.Wait()
+	require.NoError(t, err)
+	duckProcess = nil
+	require.NoError(t, replicaDatabase.Close())
+	startExistingReplica(t)
+
+	require.Equal(t, "db01.ignored", showReplicaStatus(t)["Replicate_Ignore_Table"])
+	primaryDatabase.MustExec("INSERT INTO db01.ignored VALUES (202)")
+	primaryDatabase.MustExec("INSERT INTO db01.witness VALUES (202)")
+	waitForReplicaToCatchUp(t)
+	status := showReplicaStatus(t)
+	require.Equal(t, "Yes", status["Replica_IO_Running"])
+	require.Equal(t, "Yes", status["Replica_SQL_Running"])
+	requireReplicaResults(t, "SELECT id FROM db01.ignored", [][]any{})
+	requireReplicaResults(t, "SELECT id FROM db01.witness ORDER BY id", [][]any{{"101"}, {"202"}})
 }
