@@ -754,10 +754,8 @@ def rewrite_mysql_for_duckdb(node):
         return exp.Anonymous(this="mysql_random_bytes", expressions=[n])
     # MySQL CRC32 is IEEE of the string bytes. DuckDB has no CRC32; use __sys__.mysql_crc32.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "CRC32" and node.expressions:
-        return exp.Anonymous(
-            this="__sys__.mysql_crc32",
-            expressions=[exp.Cast(this=node.expressions[0], to=exp.DataType.build("TEXT"))],
-        )
+        crc = exp.Anonymous(this="__sys__.mysql_crc32", expressions=[exp.cast(node.expressions[0], "TEXT")])
+        return exp.cast(crc, "UBIGINT", dialect="duckdb")
     # MySQL FIND_IN_SET(str, list) -> 1-based index or 0. DuckDB has no native function.
     if isinstance(node, exp.Anonymous) and str(node.this).lower() == "find_in_set" and len(node.expressions) == 2:
         needle, hay = node.expressions
@@ -903,7 +901,7 @@ def rewrite_mysql_for_duckdb(node):
     if isinstance(node, exp.Ascii):
         digits = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.this)])
         first = exp.Substring(this=digits, start=exp.Literal.number(1), length=exp.Literal.number(2))
-        return exp.cast(exp.DPipe(this=exp.Literal.string("0x0"), expression=first), "INT")
+        return exp.cast(exp.DPipe(this=exp.Literal.string("0x0"), expression=first), "BIGINT")
     if isinstance(node, exp.Chr) and not node.args.get("charset"):
         words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a.transform(rewrite_mysql_for_duckdb)])
                  for a in node.expressions]

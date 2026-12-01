@@ -226,7 +226,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "ASCII is first byte",
 			input:    "SELECT ASCII(s) FROM mytable",
-			expected: "SELECT CAST('0x0' || SUBSTRING(HEX(__SYS__.MYSQL_BYTES(s)), 1, 2) AS INT) FROM mytable",
+			expected: "SELECT CAST('0x0' || SUBSTRING(HEX(__SYS__.MYSQL_BYTES(s)), 1, 2) AS BIGINT) FROM mytable",
 		},
 		{
 			name:     "CHAR concatenates binary integer encodings",
@@ -536,7 +536,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "CRC32 uses sys macro",
 			input:    "SELECT CRC32(i) FROM mytable",
-			expected: "SELECT __SYS__.MYSQL_CRC32(CAST(i AS TEXT)) FROM mytable",
+			expected: "SELECT CAST(__SYS__.MYSQL_CRC32(CAST(i AS TEXT)) AS UBIGINT) FROM mytable",
 		},
 		{
 			name:     "CAST AS DECIMAL is integer scale",
