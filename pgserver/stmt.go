@@ -392,11 +392,11 @@ func matchesGrafanaPath(tokens []scanner.InspectToken) bool {
 	return true
 }
 
-// A range alias or CTE declaration may also look like quote_ident(columns).
+// A range alias or CTE declaration may also look like an identifier function call.
 // In ambiguous positions let the PG grammar decide: a function name may be
 // schema-qualified, whereas a declared alias cannot. The Grafana expressions
 // have unambiguous prefixes and never need this extra parse.
-func isQuoteIdentCall(query string, tokens []scanner.InspectToken, i int) bool {
+func isIdentFunctionCall(query string, tokens []scanner.InspectToken, i int) bool {
 	if i == 0 {
 		return true
 	}
@@ -444,13 +444,16 @@ func rewriteGrafanaSelect(query string, searchPath func() ([]string, error)) (st
 		case t.ID == lexbase.IDENT && (i == 0 || tokens[i-1].ID != '.') && i+1 < len(tokens) && tokens[i+1].ID == '(':
 			switch t.Str {
 			case "quote_ident":
-				if !isQuoteIdentCall(query, tokens, i) {
+				if !isIdentFunctionCall(query, tokens, i) {
 					continue
 				}
 				// Keep the existing #518 macro and its PG16 keyword list.
 				replacement = "__sys__.quote_ident"
 			case "parse_ident":
 				if i+3 >= len(tokens) || tokens[i+2].ID != lexbase.SCONST || tokens[i+3].ID != ')' {
+					continue
+				}
+				if !isIdentFunctionCall(query, tokens, i) {
 					continue
 				}
 				names, err := parseIdentLiteral(tokens[i+2].Str)

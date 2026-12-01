@@ -405,6 +405,15 @@ func TestPGCatalogDriverReflection(t *testing.T) {
 				conn, err := pgx.Connect(ctx, dsn+"?default_query_exec_mode="+mode)
 				require.NoError(t, err)
 				defer conn.Close(ctx)
+				for _, query := range []string{
+					`SELECT x FROM (VALUES (1)) AS parse_ident('x')`,
+					`SELECT x FROM (VALUES (1)) parse_ident('x')`,
+				} {
+					var x int
+					require.NoError(t, conn.QueryRow(ctx, query).Scan(&x), query)
+					require.Equal(t, 1, x, query)
+				}
+
 				showTables := func() []string {
 					rows, err := conn.Query(ctx, string(show))
 					require.NoError(t, err)

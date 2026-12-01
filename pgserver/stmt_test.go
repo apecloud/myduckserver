@@ -281,6 +281,7 @@ func TestGrafanaParseIdentLiteral(t *testing.T) {
 	}
 	for _, query := range []string{`SELECT parse_ident($1)`, `SELECT parse_ident(name) FROM t`,
 		`SELECT 'parse_ident(''x'')'`, `SELECT other.parse_ident('X')`, `SELECT parse_ident('a', false)`,
+		`SELECT x FROM (VALUES (1)) AS parse_ident('x')`, `SELECT x FROM (VALUES (1)) parse_ident('x')`,
 		`SELECT x FROM (VALUES (1)) AS quote_ident(x)`, `SELECT x FROM (VALUES (1)) quote_ident(x)`,
 		`WITH t AS (SELECT 1), quote_ident(x) AS (SELECT 2) SELECT * FROM quote_ident`} {
 		got, _, err := rewriteGrafanaSelect(query, nil)
