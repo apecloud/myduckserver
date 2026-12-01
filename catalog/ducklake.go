@@ -22,7 +22,7 @@ import (
 
 // DuckDBExtensionVersion is the ABI/version used by the Go DuckDB binding in
 // this repository. Extension artifacts are never downloaded at runtime.
-const DuckDBExtensionVersion = "1.5.5"
+const DuckDBExtensionVersion = "1.5.6"
 
 // DuckDBExtensionABI is kept as a separate field in the manifest so an
 // artifact cannot be accidentally paired with a different DuckDB binding.
@@ -51,12 +51,12 @@ type ExtensionArtifact struct {
 
 var linuxDuckLakeExtensionManifests = map[string][]ExtensionArtifact{
 	"amd64": {
-		{Name: "httpfs", FileName: "httpfs.duckdb_extension", SHA256: "887c392b1e49128d11667c81e3698d8b00dfdeb456771acf66d05a0f74f7b7d8", Architecture: "amd64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
-		{Name: "ducklake", FileName: "ducklake.duckdb_extension", SHA256: "e51bf9e8d933d0e83780ae096455501b542cf962569a2ce5613532d702c08302", Architecture: "amd64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
+		{Name: "httpfs", FileName: "httpfs.duckdb_extension", SHA256: "ff36e7d2561e21b958c243c6bd5f6a10cfc055a98ea76c0280b94728b57588e2", Architecture: "amd64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
+		{Name: "ducklake", FileName: "ducklake.duckdb_extension", SHA256: "ea906a0ffba2dabe96935e8ca19b5214b50640490a27db9139e86c5d369edb64", Architecture: "amd64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
 	},
 	"arm64": {
-		{Name: "httpfs", FileName: "httpfs.duckdb_extension", SHA256: "eba6e263e395a83966090f1f11ade63630b1b21422f0f2813858d179d42ea1e9", Architecture: "arm64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
-		{Name: "ducklake", FileName: "ducklake.duckdb_extension", SHA256: "d0b57c8e261b89a1ae367c7224f0857cfde72ab6cf2609f188e0de9b897b1088", Architecture: "arm64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
+		{Name: "httpfs", FileName: "httpfs.duckdb_extension", SHA256: "ae940d800b7f938a4848d0eebcffb28dda0bbed76987f11dc55faa6d1a86db0d", Architecture: "arm64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
+		{Name: "ducklake", FileName: "ducklake.duckdb_extension", SHA256: "f108bf02c7576f8d7aa32a600046edaa006400d63435ad0478fa35c43a27a646", Architecture: "arm64", ABI: DuckDBExtensionABI, Version: DuckDBExtensionVersion},
 	},
 }
 
@@ -1761,7 +1761,7 @@ func (rt *duckLakeRuntime) initializeSQLLocked(ctx context.Context, key any, exe
 		}
 	}
 
-	// DuckDB 1.5.5 rejects parameters in CREATE SECRET expressions. This SQL
+	// DuckDB 1.5.6 rejects parameters in CREATE SECRET expressions. This SQL
 	// is issued only by the service initializer, after the protocol gate, and
 	// never passes through query audit or request logging. Quote every value as
 	// a SQL string literal so configuration cannot turn the internal statement
