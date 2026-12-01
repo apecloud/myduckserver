@@ -1398,6 +1398,12 @@ func (h *ConnectionHandler) handleExecute(message *pgproto3.Execute) (err error)
 	rowsAffected := int32(0)
 
 	callback := h.spoolRowsCallback(query, &rowsAffected, true)
+	if template := portalData.Statement.grafanaTemplate; template != "" {
+		portalData.Statement.String = template
+		if err := h.convertPGSelect(&portalData.Statement, false); err != nil {
+			return err
+		}
+	}
 	err = h.duckHandler.ComExecuteBound(h.protocolContext(), h.mysqlConn, portalData, callback)
 	if err != nil {
 		return err

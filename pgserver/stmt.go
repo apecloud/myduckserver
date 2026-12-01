@@ -2,6 +2,7 @@ package pgserver
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -11,9 +12,11 @@ import (
 
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/lexbase"
+	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/parser"
 	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/scanner"
 	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/duckdb/duckdb-go/v2"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var wellKnownStatementTags = map[string]struct{}{
@@ -323,6 +326,158 @@ var (
 	pgProtectedToken   = regexp.MustCompile(`\x00([0-9]+)\x00`)
 	simpleQuotedName   = regexp.MustCompile(`^"[a-zA-Z_][a-zA-Z_0-9$]*"$`)
 )
+
+// PostgreSQL's UTF-8 parse_ident accepts high-bit bytes as identifier letters.
+// Quoting allows any nonempty name and doubles embedded quotation marks.
+var pgIdentPart = regexp.MustCompile(`^(?:"((?:[^"]|"")+)"|([A-Za-z_\x{80}-\x{10ffff}][A-Za-z_0-9$\x{80}-\x{10ffff}]*))`)
+
+func parseIdentLiteral(input string) ([]string, error) {
+	const spaces = " \t\n\r\f"
+	var names []string
+	for rest := strings.TrimLeft(input, spaces); ; {
+		part := pgIdentPart.FindStringSubmatch(rest)
+		if part == nil {
+			break
+		}
+		name := strings.ReplaceAll(part[1], `""`, `"`)
+		if part[2] != "" {
+			// PostgreSQL folds ASCII letters only in multibyte encodings.
+			name = strings.Map(func(r rune) rune {
+				if r >= 'A' && r <= 'Z' {
+					return r + ('a' - 'A')
+				}
+				return r
+			}, part[2])
+		}
+		names = append(names, name)
+		rest = strings.TrimLeft(rest[len(part[0]):], spaces)
+		if rest == "" {
+			return names, nil
+		}
+		if rest[0] != '.' {
+			break
+		}
+		rest = strings.TrimLeft(rest[1:], spaces)
+	}
+	return nil, &pgconn.PgError{Code: "22023", Message: fmt.Sprintf(`string is not a valid identifier: "%s"`, input)}
+}
+
+func textArraySQL(items []string) string {
+	literals := make([]string, len(items))
+	for i, item := range items {
+		literals[i] = "'" + sqlStringLiteral(item) + "'"
+	}
+	return "ARRAY[" + strings.Join(literals, ", ") + "]::VARCHAR[]"
+}
+
+// Include the IN and its closing parenthesis: a similar-looking SELECT with
+// additional predicates, or an occurrence inside a literal, must not match.
+var grafanaPathTokens = scanner.Inspect(`IN (
+	SELECT CASE WHEN trim(s[i]) = '"$user"' THEN user ELSE trim(s[i]) END
+	FROM generate_series(array_lower(string_to_array(current_setting('search_path'),','),1),
+		array_upper(string_to_array(current_setting('search_path'),','),1)) AS i,
+		string_to_array(current_setting('search_path'),',') s)`)
+
+func matchesGrafanaPath(tokens []scanner.InspectToken) bool {
+	pattern := grafanaPathTokens[:len(grafanaPathTokens)-1] // omit EOF
+	if len(tokens) < len(pattern) {
+		return false
+	}
+	for i, want := range pattern {
+		got := tokens[i]
+		if got.ID != want.ID || got.Str != want.Str || got.Quoted != want.Quoted {
+			return false
+		}
+	}
+	return true
+}
+
+// A range alias or CTE declaration may also look like an identifier function call.
+// In ambiguous positions let the PG grammar decide: a function name may be
+// schema-qualified, whereas a declared alias cannot. The Grafana expressions
+// have unambiguous prefixes and never need this extra parse.
+func isIdentFunctionCall(query string, tokens []scanner.InspectToken, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch tokens[i-1].ID {
+	case lexbase.AS, lexbase.WITH, lexbase.RECURSIVE:
+		return false
+	case lexbase.SELECT, lexbase.THEN, lexbase.ELSE, lexbase.WHERE, lexbase.WHEN,
+		lexbase.AND, lexbase.OR, lexbase.BY, '(', '=', lexbase.CONCAT:
+		return true
+	}
+	pos := tokens[i].Start
+	_, err := parser.ParseOne(query[:pos] + "__sys__." + query[pos:])
+	return err == nil
+}
+
+// With no path reader Parse only needs a typed empty array to describe the
+// result. Execute renders the same SQL against the then-current PG session.
+func rewriteGrafanaSelect(query string, searchPath func() ([]string, error)) (string, bool, error) {
+	lower := strings.ToLower(query)
+	if !strings.Contains(lower, "parse_ident") && !strings.Contains(lower, "quote_ident") && !strings.Contains(query, "search_path") {
+		return query, false, nil
+	}
+	var out strings.Builder
+	var pathSQL string
+	var end int32
+	tokens := scanner.Inspect(query)
+	for i := 0; i < len(tokens); i++ {
+		t := tokens[i]
+		var replacement string
+		switch {
+		case t.ID == lexbase.IN && matchesGrafanaPath(tokens[i:]):
+			if pathSQL == "" {
+				var items []string
+				if searchPath != nil {
+					var err error
+					items, err = searchPath()
+					if err != nil {
+						return "", false, err
+					}
+				}
+				pathSQL = "IN (SELECT unnest(" + textArraySQL(items) + "))"
+			}
+			replacement = pathSQL
+			i += len(grafanaPathTokens) - 2 // last token before EOF
+		case t.ID == lexbase.IDENT && (i == 0 || tokens[i-1].ID != '.') && i+1 < len(tokens) && tokens[i+1].ID == '(':
+			switch t.Str {
+			case "quote_ident":
+				if !isIdentFunctionCall(query, tokens, i) {
+					continue
+				}
+				// Keep the existing #518 macro and its PG16 keyword list.
+				replacement = "__sys__.quote_ident"
+			case "parse_ident":
+				if i+3 >= len(tokens) || tokens[i+2].ID != lexbase.SCONST || tokens[i+3].ID != ')' {
+					continue
+				}
+				if !isIdentFunctionCall(query, tokens, i) {
+					continue
+				}
+				names, err := parseIdentLiteral(tokens[i+2].Str)
+				if err != nil {
+					return "", false, err
+				}
+				replacement = "(" + textArraySQL(names) + ")"
+				i += 3
+			default:
+				continue
+			}
+		default:
+			continue
+		}
+		out.WriteString(query[end:t.Start])
+		out.WriteString(replacement)
+		end = tokens[i].End
+	}
+	if end == 0 {
+		return query, false, nil
+	}
+	out.WriteString(query[end:])
+	return out.String(), pathSQL != "", nil
+}
 
 // ConvertToSys applies compatibility rewrites to executable SQL. Hide literal
 // text while matching, including dollar quotes and quoted punctuation. The PG
