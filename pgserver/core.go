@@ -64,13 +64,35 @@ func SearchPath(ctx *sql.Context) ([]string, error) {
 		return nil, err
 	}
 
-	pathElems := strings.Split(searchPathVar.(string), ",")
-	path := make([]string, len(pathElems))
-	for i, pathElem := range pathElems {
+	path := splitSearchPath(searchPathVar.(string))
+	for i, pathElem := range path {
 		path[i] = normalizeSearchPathSchema(ctx, pathElem)
 	}
 
 	return path, nil
+}
+
+// Keep identifier quotes for callers that compare against quote_ident.
+func splitSearchPath(setting string) []string {
+	var path []string
+	start := 0
+	quoted := false
+	for i := 0; i < len(setting); i++ {
+		switch setting[i] {
+		case '"':
+			if quoted && i+1 < len(setting) && setting[i+1] == '"' {
+				i++ // Escaped quote inside the identifier.
+				continue
+			}
+			quoted = !quoted
+		case ',':
+			if !quoted {
+				path = append(path, setting[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(path, setting[start:])
 }
 
 func normalizeSearchPathSchema(ctx *sql.Context, schemaName string) string {

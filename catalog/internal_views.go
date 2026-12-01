@@ -237,7 +237,7 @@ FROM (
     INNER JOIN __sys__.pg_namespace n ON n.nspname = t.schema_name
     WHERE NOT t.internal
       AND NOT t.temporary
-      AND t.database_name NOT IN ('system', 'temp', 'memory')
+      AND t.database_name NOT IN ('system', 'temp')
       AND t.schema_name NOT IN ('__sys__', 'mysql', 'performance_schema', 'main', 'pg_catalog', 'information_schema', 'pg_toast')
     UNION ALL
     SELECT
@@ -282,7 +282,7 @@ FROM (
     INNER JOIN __sys__.pg_namespace n ON n.nspname = v.schema_name
     WHERE NOT v.internal
       AND NOT v.temporary
-      AND v.database_name NOT IN ('system', 'temp', 'memory')
+      AND v.database_name NOT IN ('system', 'temp')
       AND v.schema_name NOT IN ('__sys__', 'mysql', 'performance_schema', 'main', 'pg_catalog', 'information_schema', 'pg_toast')
     UNION ALL
     SELECT
@@ -356,7 +356,7 @@ WHERE live.rn = 1`,
     0 AS attinhcount, 0 AS attcollation, NULL::VARCHAR AS attacl, NULL::VARCHAR AS attoptions,
     NULL::VARCHAR AS attfdwoptions
 FROM duckdb_columns() c
-WHERE NOT c.internal AND c.database_name NOT IN ('system','temp','memory')
+WHERE NOT c.internal AND c.database_name NOT IN ('system','temp')
   AND c.schema_name NOT IN ('__sys__','mysql','performance_schema','main','pg_catalog','information_schema','pg_toast')
 QUALIFY dense_rank() OVER (PARTITION BY c.schema_name, c.table_name
     ORDER BY CASE c.database_name WHEN 'myduck' THEN 0 ELSE 1 END, c.database_name) = 1`,
