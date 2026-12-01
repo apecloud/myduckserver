@@ -302,7 +302,7 @@ var parallelVals = []int{
 // 2) Mergeable / unmergeable / native / no indexes
 // 3) Parallelism on / off
 func TestQueries(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The grouped HAVING AVG(x) > 0 case returns an extra (1, 0) row.")
 	for _, numPartitions := range numPartitionsVals {
 		for _, indexBehavior := range indexBehaviors {
 			for _, parallelism := range parallelVals {
@@ -327,7 +327,7 @@ func TestQueries(t *testing.T) {
 
 // TestQueriesPreparedSimple runs the canonical test queries against a single threaded index enabled harness.
 func TestQueriesPreparedSimple(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The prepared CTE with a scalar SUM subquery returns an empty query error.")
 	harness := NewDefaultDuckHarness()
 	if harness.IsUsingServer() {
 		t.Skip("issue: https://github.com/dolthub/dolt/issues/6904 and https://github.com/dolthub/dolt/issues/6901")
@@ -455,9 +455,16 @@ func useMySQLCompatibilityVersionExpectations(t *testing.T) {
 			{"autocommit", "ON"}, {"version", compatibilityVersion},
 		},
 		`SHOW VARIABLES LIKE 'VERSION'`: {{"version", compatibilityVersion}},
+		// The upstream logarithm expectations differ from the correctly rounded float64 values by 1 ULP.
+		`select ln(i) from mytable order by i`:     {{0.0}, {0.6931471805599453}, {1.0986122886681098}},
+		`select log10(i) from mytable order by i`:  {{0.0}, {0.3010299956639812}, {0.47712125471966244}},
+		`select log(3, i) from mytable order by i`: {{0.0}, {0.6309297535714574}, {1.0}},
 	})
 	apply(queries.FunctionQueryTests, map[string][]sql.Row{
-		`SELECT version()`: {{compatibilityVersion}},
+		`SELECT version()`:                       {{compatibilityVersion}},
+		`select log2(i) from mytable order by i`: {{0.0}, {1.0}, {1.584962500721156}},
+		// MySQL 8.4 returns a signed integer for MOD on a signed BIGINT column.
+		`SELECT MOD(i, 2) from mytable order by i limit 1`: {{int64(1)}},
 	})
 	t.Cleanup(func() {
 		for _, override := range applied {
@@ -525,18 +532,18 @@ func TestLateralJoin(t *testing.T) {
 
 // TestJoinPlanning runs join-specific tests for merge
 func TestJoinPlanning(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("A MERGE_JOIN hint produces LookupJoin where the test expects MergeJoin.")
 	enginetest.TestJoinPlanning(t, NewDefaultDuckHarness())
 }
 
 // TestJoinOps runs join-specific tests for merge
 func TestJoinOps(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The empty-join scalar subquery case returns no rows where (1, 0) is expected.")
 	enginetest.TestJoinOps(t, NewDefaultDuckHarness(), enginetest.DefaultJoinOpTests)
 }
 
 func TestJoinStats(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Join stat cases return before checking plans because the catalog lacks sql.TableFunctionProvider.")
 	harness := NewDefaultDuckHarness()
 	if harness.IsUsingServer() {
 		t.Skip("join stats don't work with bindvars")
@@ -546,19 +553,19 @@ func TestJoinStats(t *testing.T) {
 
 // TestJSONTableQueries runs the canonical test queries against a single threaded index enabled harness.
 func TestJSONTableQueries(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Joining JSON_TABLE to one_pk fails to parse the COLUMNS clause.")
 	enginetest.TestJSONTableQueries(t, NewDefaultDuckHarness())
 }
 
 // TestJSONTableScripts runs the canonical test queries against a single threaded index enabled harness.
 func TestJSONTableScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("JSON_TABLE over organizations.members fails to parse the COLUMNS clause.")
 	enginetest.TestJSONTableScripts(t, NewDefaultDuckHarness())
 }
 
 // TestBrokenJSONTableScripts runs the canonical test queries against a single threaded index enabled harness.
 func TestBrokenJSONTableScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The skipping memory harness skips both broken JSON_TABLE scripts before their assertions.")
 	enginetest.TestBrokenJSONTableScripts(t, enginetest.NewSkippingMemoryHarness())
 }
 
@@ -1006,7 +1013,7 @@ func TestQueryErrors(t *testing.T) {
 }
 
 func TestInfoSchema(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Information schema setup fails because fk_tbl does not support foreign key operations.")
 	enginetest.TestInfoSchema(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
@@ -1049,10 +1056,10 @@ func TestAutocommitRecoversAfterQueryError(t *testing.T) {
 	require.Nil(t, ctx.GetTransaction())
 	require.Nil(t, sess.TryGetTxn())
 
-	query := "SELECT UNHEX(s) FROM mytable ORDER BY i LIMIT 1"
+	query := "SELECT s REGEXP '[' FROM mytable ORDER BY i LIMIT 1"
 	ctx = ctx.WithQuery(query)
 	_, _, _, err = e.Query(ctx, query)
-	require.ErrorContains(t, err, "Invalid input for hex digit")
+	require.ErrorContains(t, err, "Invalid Input Error: missing ]: [")
 	require.False(t, ctx.GetIgnoreAutoCommit())
 	require.Nil(t, ctx.GetTransaction())
 	require.Nil(t, sess.TryGetTxn())
@@ -1093,10 +1100,10 @@ func TestExplicitTransactionPreservedAfterQueryError(t *testing.T) {
 	require.NotNil(t, tx)
 	require.NotNil(t, duckTx)
 
-	query := "SELECT UNHEX(s) FROM mytable ORDER BY i LIMIT 1"
+	query := "SELECT s REGEXP '[' FROM mytable ORDER BY i LIMIT 1"
 	ctx = ctx.WithQuery(query)
 	_, _, _, err = e.Query(ctx, query)
-	require.ErrorContains(t, err, "Invalid input for hex digit")
+	require.ErrorContains(t, err, "Invalid Input Error: missing ]: [")
 	require.True(t, ctx.GetIgnoreAutoCommit())
 	require.Same(t, tx, ctx.GetTransaction())
 	require.Same(t, duckTx, sess.TryGetTxn())
@@ -1482,12 +1489,12 @@ func TestInsertIgnoreInto(t *testing.T) {
 }
 
 func TestInsertDuplicateKeyKeyless(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("ON DUPLICATE KEY UPDATE on a keyless table fails to parse at DUPLICATE.")
 	enginetest.TestInsertDuplicateKeyKeyless(t, NewDefaultDuckHarness())
 }
 
 func TestIgnoreIntoWithDuplicateUniqueKeyKeyless(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("INSERT IGNORE into one_uniq reports two affected rows instead of three.")
 	enginetest.TestIgnoreIntoWithDuplicateUniqueKeyKeyless(t, NewDefaultDuckHarness())
 }
 
@@ -1505,7 +1512,7 @@ func TestInsertIntoErrors(t *testing.T) {
 }
 
 func TestBrokenInsertScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Upstream TestBrokenInsertScripts calls t.Skip before running the first insert script.")
 	enginetest.TestBrokenInsertScripts(t, NewDefaultDuckHarness())
 }
 
@@ -1514,27 +1521,26 @@ func TestGeneratedColumns(t *testing.T) {
 }
 
 func TestGeneratedColumnPlans(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Executing a generated-column plan for debug, estimates or analyze returns an empty query error.")
 	enginetest.TestGeneratedColumnPlans(t, NewDefaultDuckHarness())
 }
 
 func TestSysbenchPlans(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Executing the sbtest1 self-join plan returns an empty query error before plan comparison.")
 	enginetest.TestSysbenchPlans(t, NewDefaultDuckHarness())
 }
 
 func TestStatistics(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("ANALYZE TABLE on a single integer column divides by zero in StatsProv.estimateStats.")
 	enginetest.TestStatistics(t, NewDefaultDuckHarness())
 }
 
 func TestStatisticIndexFilters(t *testing.T) {
-	t.Skip("wait for fix")
 	enginetest.TestStatisticIndexFilters(t, NewDefaultDuckHarness())
 }
 
 func TestSpatialInsertInto(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Spatial insert setup rejects the MySQL GEOMETRY column type.")
 	enginetest.TestSpatialInsertInto(t, NewDefaultDuckHarness())
 }
 
@@ -1576,7 +1582,7 @@ func TestLoadDataFailing(t *testing.T) {
 }
 
 func TestSelectIntoFile(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The transpiler rejects INTO OUTFILE and INTO DUMPFILE after the SELECT list and FROM clause.")
 	enginetest.TestSelectIntoFile(t, NewDefaultDuckHarness())
 }
 
@@ -1633,7 +1639,7 @@ func TestUpdate(t *testing.T) {
 }
 
 func TestUpdateIgnore(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The transpiler expects a table name at IGNORE in UPDATE IGNORE.")
 	enginetest.TestUpdateIgnore(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
@@ -1670,7 +1676,7 @@ func TestOnUpdateExprScripts(t *testing.T) {
 }
 
 func TestSpatialUpdate(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Spatial update setup rejects the MySQL GEOMETRY column type.")
 	enginetest.TestSpatialUpdate(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
@@ -1684,7 +1690,7 @@ func TestDeleteFromErrors(t *testing.T) {
 }
 
 func TestSpatialDeleteFrom(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Spatial delete setup rejects the MySQL GEOMETRY column type.")
 	enginetest.TestSpatialDelete(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
@@ -1751,22 +1757,22 @@ func TestConvert(t *testing.T) {
 }
 
 func TestScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The histogram bucket merging script divides by zero in StatsProv.estimateStats during ANALYZE TABLE.")
 	enginetest.TestScripts(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
 func TestSpatialScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Creating tables with POINT, LINESTRING or POLYGON defaults reports unsupported MySQL types.")
 	enginetest.TestSpatialScripts(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
 func TestSpatialIndexScripts(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Spatial index setup rejects GEOMETRY and POINT columns.")
 	enginetest.TestSpatialIndexScripts(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
 func TestSpatialIndexPlans(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The ST_Intersects plan fixture cannot create a POINT column.")
 	enginetest.TestSpatialIndexPlans(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
@@ -1777,7 +1783,7 @@ func TestNumericErrorScripts(t *testing.T) {
 }
 
 func TestUserPrivileges(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Selecting the grants test view panics because *memory.Session lacks ConnectionHolder.CloseConn.")
 	harness := NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver)
 	if harness.IsUsingServer() {
 		t.Skip("TestUserPrivileges test depend on Context to switch the user to run test queries")
@@ -1786,7 +1792,7 @@ func TestUserPrivileges(t *testing.T) {
 }
 
 func TestUserAuthentication(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The authentication fixture cannot open testdata/selfsigned_cert.pem from the root package.")
 	harness := NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver)
 	if harness.IsUsingServer() {
 		t.Skip("TestUserPrivileges test depend on Context to switch the user to run test queries")
@@ -1795,12 +1801,11 @@ func TestUserAuthentication(t *testing.T) {
 }
 
 func TestPrivilegePersistence(t *testing.T) {
-	t.Skip("wait for fix")
 	enginetest.TestPrivilegePersistence(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
 func TestComplexIndexQueries(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("DuckDB rejects WHERE after the JOIN without ON in the three_pks test view.")
 	harness := NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver)
 	enginetest.TestComplexIndexQueries(t, harness)
 }
@@ -2228,8 +2233,11 @@ func TestAddColumn(t *testing.T) {
 					Expected: []sql.Row{{types.NewOkResult(1)}},
 				},
 				{
-					Query:    "update mytable set s2 = 'updated s2' where i2 = 42;",
-					Expected: []sql.Row{{types.OkResult{RowsAffected: 3}}},
+					Query: "update mytable set s2 = 'updated s2' where i2 = 42;",
+					Expected: []sql.Row{{types.OkResult{
+						RowsAffected: 3,
+						Info:         plan.UpdateInfo{Matched: 3, Updated: 3},
+					}}},
 				},
 				{
 					Query: "SELECT * FROM mytable ORDER BY i;",
@@ -2653,7 +2661,7 @@ func TestCreateDatabase(t *testing.T) {
 }
 
 func TestPkOrdinalsDDL(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("After MODIFY COLUMN, information_schema reports column y at ordinal 5 instead of 2.")
 	enginetest.TestPkOrdinalsDDL(t, NewDefaultDuckHarness())
 }
 
@@ -2711,7 +2719,7 @@ func TestDropCheckConstraints(t *testing.T) {
 }
 
 func TestReadOnly(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The read-only test cannot set ReadOnly on the *DuckTestEngine wrapper.")
 	enginetest.TestReadOnly(t, NewDefaultDuckHarness(), true /* testStoredProcedures */)
 }
 
@@ -3055,7 +3063,7 @@ func TestShowTableStatus(t *testing.T) {
 }
 
 func TestAddDropPks(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("ALTER TABLE ADD PRIMARY KEY on t1 reports that the table is not primary key alterable.")
 	enginetest.TestAddDropPks(t, NewDefaultDuckHarness())
 }
 
@@ -3083,7 +3091,7 @@ func TestBlobs(t *testing.T) {
 }
 
 func TestIndexes(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Duplicate inserts return a DuckDB constraint error instead of the expected duplicate unique key error type.")
 	enginetest.TestIndexes(t, NewDefaultDuckHarness())
 }
 
@@ -3126,7 +3134,7 @@ func TestValidateSession(t *testing.T) {
 }
 
 func TestPrepared(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The prepared subquery with one placeholder reports zero bound arguments.")
 	enginetest.TestPrepared(t, NewDefaultDuckHarness())
 }
 
@@ -3146,12 +3154,12 @@ func TestPreparedInsert(t *testing.T) {
 }
 
 func TestPreparedStatements(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("EXECUTE sd USING @d fails to parse at USING in the time binding case.")
 	enginetest.TestPreparedStatements(t, NewDefaultDuckHarness())
 }
 
 func TestCharsetCollationEngine(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("Inserting a UTF-16 literal with embedded NULs fails with an unterminated quoted string.")
 	harness := NewDefaultDuckHarness()
 	if harness.IsUsingServer() {
 		// Note: charset introducer needs to be handled with the SQLVal when preparing
@@ -3162,7 +3170,7 @@ func TestCharsetCollationEngine(t *testing.T) {
 }
 
 func TestCharsetCollationWire(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("DuckHarness wraps *sqle.Engine, so the collation wire checks skip every case.")
 	if _, ok := os.LookupEnv("CI_TEST"); !ok {
 		t.Skip("Skipping test that requires CI_TEST=true")
 	}
@@ -3171,7 +3179,7 @@ func TestCharsetCollationWire(t *testing.T) {
 }
 
 func TestDatabaseCollationWire(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("DuckHarness wraps *sqle.Engine, so the database collation wire checks skip every case.")
 	if _, ok := os.LookupEnv("CI_TEST"); !ok {
 		t.Skip("Skipping test that requires CI_TEST=true")
 	}
@@ -3180,7 +3188,7 @@ func TestDatabaseCollationWire(t *testing.T) {
 }
 
 func TestTypesOverWire(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("DuckHarness wraps *sqle.Engine, so the wire type checks skip every case.")
 	if _, ok := os.LookupEnv("CI_TEST"); !ok {
 		t.Skip("Skipping test that requires CI_TEST=true")
 	}
@@ -3271,7 +3279,7 @@ func findTable(dbs []sql.Database, tableName string) (sql.Database, sql.Table) {
 }
 
 func TestSQLLogicTests(t *testing.T) {
-	t.Skip("wait for fix")
+	t.Skip("The case-insensitive join fixture cannot resolve the utf8mb4_0900_ai_ci collation.")
 	enginetest.TestSQLLogicTests(t, NewDuckHarness("default", 1, testNumPartitions, true, mergableIndexDriver))
 }
 
