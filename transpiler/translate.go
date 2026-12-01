@@ -908,12 +908,8 @@ def rewrite_mysql_for_duckdb(node):
         words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a.transform(rewrite_mysql_for_duckdb)])
                  for a in node.expressions]
         return exp.Anonymous(this="from_hex", expressions=[exp.Anonymous(this="concat", expressions=words)])
-    # MySQL JSON_PRETTY -> DuckDB json_pretty on JSON values.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY" and node.expressions:
-        return exp.Anonymous(
-            this="json_pretty",
-            expressions=[exp.Cast(this=node.expressions[0], to=exp.DataType.build("JSON"))],
-        )
+    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY":
+        return exp.Anonymous(this="mysql_json_pretty", expressions=[exp.cast(node.expressions[0], "TEXT")])
     # MySQL JSON_LENGTH counts array entries, object members, and scalars as one.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_LENGTH" and len(node.expressions) in (1, 2):
         target = node.expressions[0]
@@ -958,10 +954,13 @@ def rewrite_mysql_for_duckdb(node):
     # MySQL JSON_KEYS returns NULL on bad JSON. DuckDB json_keys errors.
     if isinstance(node, exp.JSONKeys):
         inner = node.this.transform(rewrite_mysql_for_duckdb) if node.this is not None else node.this
-        return exp.Anonymous(
-            this="json_keys",
-            expressions=[exp.TryCast(this=inner, to=exp.DataType.build("JSON"))],
-        )
+        doc = exp.TryCast(this=inner, to=exp.DataType.build("JSON"))
+        if node.expression is not None:
+            doc = exp.JSONExtract(this=doc, expression=node.expression)
+        keys = exp.Anonymous(this="json_keys", expressions=[doc])
+        return exp.If(this=exp.EQ(this=exp.Anonymous(this="json_type", expressions=[doc.copy()]),
+                                  expression=exp.Literal.string("OBJECT")),
+                      true=exp.Anonymous(this="to_json", expressions=[keys]), false=exp.Null())
     # MySQL accepts YYYYMMDD date strings; DuckDB DATE needs YYYY-MM-DD.
     def _compact_date_literal(e):
         if isinstance(e, exp.Literal) and e.is_string:
@@ -976,42 +975,9 @@ def rewrite_mysql_for_duckdb(node):
             updated.set("this", _compact_date_literal(inner.this))
             return node.__class__(this=updated)
         return node.__class__(this=_compact_date_literal(inner))
-    # MySQL JSON_MERGE is object merge; DuckDB json_merge_patch is the closest builtin.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_MERGE" and len(node.expressions) == 2:
-        a, b = node.expressions
-        return exp.Anonymous(
-            this="json_merge_patch",
-            expressions=[
-                exp.Cast(this=a, to=exp.DataType.build("JSON")),
-                exp.Cast(this=b, to=exp.DataType.build("JSON")),
-            ],
-        )
-    # MySQL JSON_MERGE_PRESERVE concatenates arrays; objects still use merge_patch.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_MERGE_PRESERVE" and len(node.expressions) == 2:
-        a, b = node.expressions
-        aj = exp.Cast(this=a, to=exp.DataType.build("JSON"))
-        bj = exp.Cast(this=b, to=exp.DataType.build("JSON"))
-        both_arrays = exp.and_(
-            exp.EQ(this=exp.Anonymous(this="json_type", expressions=[aj]), expression=exp.Literal.string("ARRAY")),
-            exp.EQ(this=exp.Anonymous(this="json_type", expressions=[bj]), expression=exp.Literal.string("ARRAY")),
-        )
-        concat = exp.Anonymous(
-            this="to_json",
-            expressions=[
-                exp.Anonymous(
-                    this="list_concat",
-                    expressions=[
-                        exp.Anonymous(this="json_extract", expressions=[aj, exp.Literal.string("$")]),
-                        exp.Anonymous(this="json_extract", expressions=[bj, exp.Literal.string("$")]),
-                    ],
-                )
-            ],
-        )
-        return exp.If(
-            this=both_arrays,
-            true=concat,
-            false=exp.Anonymous(this="json_merge_patch", expressions=[aj, bj]),
-        )
+    if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("JSON_MERGE", "JSON_MERGE_PRESERVE"):
+        docs = [exp.cast(arg.transform(rewrite_mysql_for_duckdb), "TEXT") for arg in node.expressions]
+        return exp.cast(exp.Anonymous(this="mysql_json_merge_preserve", expressions=docs), "JSON")
     # Numeric MySQL offsets are minutes east of UTC. DuckDB timezone()
     # accepts IANA names, but does not resolve strings such as "+04:00".
     if isinstance(node, exp.ConvertTimezone):

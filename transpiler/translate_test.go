@@ -234,9 +234,9 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT FROM_HEX(CONCAT(__SYS__.MYSQL_CHAR_HEX(i), __SYS__.MYSQL_CHAR_HEX(i + 10))) FROM mytable",
 		},
 		{
-			name:     "JSON_PRETTY casts to JSON",
+			name:     "JSON_PRETTY uses MySQL indentation",
 			input:    "SELECT JSON_PRETTY(c3) FROM jsontable",
-			expected: "SELECT JSON_PRETTY(CAST(c3 AS JSON)) FROM jsontable",
+			expected: "SELECT MYSQL_JSON_PRETTY(CAST(c3 AS TEXT)) FROM jsontable",
 		},
 		{
 			name:     "JSON_ARRAYAGG uses DuckDB aggregate",
@@ -274,9 +274,9 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT DAYOFYEAR(CAST('2007-12-11' AS DATE)) FROM mytable",
 		},
 		{
-			name:     "JSON_MERGE becomes json_merge_patch",
+			name:     "JSON_MERGE preserves duplicate keys",
 			input:    "SELECT JSON_MERGE(c3, '{\"a\": 1}') FROM jsontable",
-			expected: "SELECT JSON_MERGE_PATCH(CAST(c3 AS JSON), CAST('{\"a\": 1}' AS JSON)) FROM jsontable",
+			expected: "SELECT CAST(MYSQL_JSON_MERGE_PRESERVE(CAST(c3 AS TEXT), CAST('{\"a\": 1}' AS TEXT)) AS JSON) FROM jsontable",
 		},
 		{
 			name:     "TIME_FORMAT becomes strftime",
@@ -351,7 +351,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "JSON_MERGE_PRESERVE concatenates arrays",
 			input:    "SELECT JSON_MERGE_PRESERVE(c3, '{\"a\": 1}') FROM jsontable",
-			expected: "SELECT CASE WHEN JSON_TYPE(CAST(c3 AS JSON)) = 'ARRAY' AND JSON_TYPE(CAST('{\"a\": 1}' AS JSON)) = 'ARRAY' THEN TO_JSON(LIST_CONCAT(JSON_EXTRACT(CAST(c3 AS JSON), '$'), JSON_EXTRACT(CAST('{\"a\": 1}' AS JSON), '$'))) ELSE JSON_MERGE_PATCH(CAST(c3 AS JSON), CAST('{\"a\": 1}' AS JSON)) END FROM jsontable",
+			expected: "SELECT CAST(MYSQL_JSON_MERGE_PRESERVE(CAST(c3 AS TEXT), CAST('{\"a\": 1}' AS TEXT)) AS JSON) FROM jsontable",
 		},
 		{
 			name:     "DATE_FORMAT percent-D is day ordinal",
@@ -531,7 +531,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "JSON_KEYS uses TRY_CAST",
 			input:    "SELECT JSON_KEYS(c3) FROM jsontable",
-			expected: "SELECT JSON_KEYS(TRY_CAST(c3 AS JSON)) FROM jsontable",
+			expected: "SELECT CASE WHEN JSON_TYPE(TRY_CAST(c3 AS JSON)) = 'OBJECT' THEN TO_JSON(JSON_KEYS(TRY_CAST(c3 AS JSON))) ELSE NULL END FROM jsontable",
 		},
 		{
 			name:     "CRC32 uses sys macro",

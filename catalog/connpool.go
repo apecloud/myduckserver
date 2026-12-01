@@ -1840,6 +1840,10 @@ func (p *ConnectionPool) registerMySQLUDFs(conn *stdsql.Conn) error {
 		}
 		if err := registerMySQLStringToVector(conn); err != nil {
 			p.registerMySQLUDFsErr = fmt.Errorf("register string_to_vector: %w", err)
+			return
+		}
+		if err := registerMySQLJSONFunctions(conn); err != nil {
+			p.registerMySQLUDFsErr = fmt.Errorf("register MySQL JSON functions: %w", err)
 		}
 	})
 	return p.registerMySQLUDFsErr
