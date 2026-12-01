@@ -54,6 +54,17 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			[]sql.Row{{12.5, -3.0}},
 		},
 		{
+			"GREATEST and LEAST union column coercion",
+			"SELECT d.x, d.s, GREATEST(d.x, d.s), LEAST(d.x, d.s) FROM " +
+				"(SELECT i AS x, s FROM extrema WHERE i=7 UNION ALL SELECT s AS x, s FROM extrema WHERE i=7) AS d ORDER BY d.x",
+			[]sql.Row{{"7", "word", "word", "7"}, {"word", "word", "word", "word"}},
+		},
+		{
+			"GREATEST and LEAST scalar subquery arguments",
+			"SELECT GREATEST((SELECT e.i), '2'), LEAST('2', (SELECT e.i)) FROM extrema AS e WHERE i=7",
+			[]sql.Row{{7.0, 2.0}},
+		},
+		{
 			"grouped order by projection alias",
 			"SELECT s AS label, i AS s FROM t GROUP BY i ORDER BY s LIMIT 1",
 			[]sql.Row{{"b", 1}},

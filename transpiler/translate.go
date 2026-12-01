@@ -479,9 +479,10 @@ def rewrite_mysql_for_duckdb(node):
         # string becomes NULL only inside list_max/list_min, which ignore it.
         extremum = "list_max" if isinstance(node, exp.Greatest) else "list_min"
         result = sqlglot.parse_one(
-            f"list_transform([?], vals -> IF(list_count(vals) = len(vals), "
+            f"list_transform(?, vals -> IF(list_count(vals) = len(vals), "
             f"{extremum}(list_transform(vals, v -> TRY_CAST(v AS DOUBLE))), NULL))[1]", read="duckdb")
-        return exp.replace_placeholders(result, exp.Anonymous(this="list_value", expressions=args))
+        values = exp.Anonymous(this="list_value", expressions=args)
+        return exp.replace_placeholders(result, exp.Anonymous(this="list_value", expressions=[values]))
     # MySQL exposes ranking results as unsigned 64-bit integers. DuckDB uses
     # signed BIGINTs unless the window result is explicitly cast.
     if isinstance(node, exp.Window) and isinstance(node.this, (exp.Rank, exp.DenseRank)):
@@ -1452,6 +1453,15 @@ def mark_numeric_extrema(tree, schema, db):
     try:
         typed = qualify(tree.copy(), schema=schema, db=db, dialect="duckdb", validate_qualify_columns=False)
         annotate_types(typed, schema=schema, dialect="duckdb")
+        # SQLGlot can infer a UNION column's type from its first branch.
+        # Leave conflicting output types unknown on the analysis copy.
+        conflicts = [left for op in typed.find_all(exp.SetOperation)
+                     for left, right in zip(op.this.selects, op.expression.selects)
+                     if isinstance(left, exp.Alias) and left.type != right.type]
+        if conflicts:
+            for col in conflicts:
+                col.set("this", exp.cast(col.this, exp.DType.UNKNOWN))
+            annotate_types(typed, schema=schema, dialect="duckdb")
     except (OptimizeError, SchemaError):
         # Leave expressions with unresolved sources to the normal translator.
         return
