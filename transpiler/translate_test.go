@@ -196,22 +196,22 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "BIT_LENGTH is octet_length times 8",
 			input:    "SELECT BIT_LENGTH(i) FROM mytable",
-			expected: "SELECT OCTET_LENGTH(CAST(i AS TEXT)) * 8 FROM mytable",
+			expected: "SELECT OCTET_LENGTH(__SYS__.MYSQL_BYTES(i)) * 8 FROM mytable",
 		},
 		{
-			name:     "OCTET_LENGTH becomes octet_length",
+			name:     "OCTET_LENGTH counts encoded bytes",
 			input:    "SELECT OCTET_LENGTH(s) FROM mytable",
-			expected: "SELECT OCTET_LENGTH(s) FROM mytable",
+			expected: "SELECT OCTET_LENGTH(__SYS__.MYSQL_BYTES(s)) FROM mytable",
 		},
 		{
 			name:     "OCTET_LENGTH keeps UTF-8 as bytes",
 			input:    "SELECT OCTET_LENGTH('中') FROM mytable",
-			expected: "SELECT OCTET_LENGTH('中') FROM mytable",
+			expected: "SELECT OCTET_LENGTH(__SYS__.MYSQL_BYTES('中')) FROM mytable",
 		},
 		{
 			name:     "UNHEX becomes from_hex",
 			input:    "SELECT UNHEX(s) FROM mytable",
-			expected: "SELECT FROM_HEX(s) FROM mytable",
+			expected: "SELECT TRY(FROM_HEX(CAST(s AS TEXT))) FROM mytable",
 		},
 		{
 			name:     "MD5 casts integers to text",
@@ -226,12 +226,12 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "ASCII is first byte",
 			input:    "SELECT ASCII(s) FROM mytable",
-			expected: "SELECT GET_BYTE(CAST(s AS BLOB), 0) FROM mytable",
+			expected: "SELECT CAST('0x0' || SUBSTRING(HEX(__SYS__.MYSQL_BYTES(s)), 1, 2) AS INT) FROM mytable",
 		},
 		{
-			name:     "CHAR concatenates chr of each arg",
+			name:     "CHAR concatenates binary integer encodings",
 			input:    "SELECT CHAR(i, i + 10) FROM mytable",
-			expected: "SELECT CONCAT(CHR(i), CHR(i + 10)) FROM mytable",
+			expected: "SELECT FROM_HEX(CONCAT(__SYS__.MYSQL_CHAR_HEX(i), __SYS__.MYSQL_CHAR_HEX(i + 10))) FROM mytable",
 		},
 		{
 			name:     "JSON_PRETTY casts to JSON",
@@ -316,7 +316,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "LOCATE with start uses strpos of substring",
 			input:    "SELECT LOCATE(UPPER('roW'), UPPER(s), POWER(10, 0)) FROM mytable",
-			expected: "SELECT CASE WHEN STRPOS(SUBSTRING(UPPER(s), POWER(10, 0)), UPPER('roW')) = 0 THEN 0 ELSE STRPOS(SUBSTRING(UPPER(s), POWER(10, 0)), UPPER('roW')) + (POWER(10, 0)) - 1 END FROM mytable",
+			expected: "SELECT CASE WHEN STRPOS(SUBSTRING(UPPER(s), CAST(POWER(10, 0) AS BIGINT)), UPPER('roW')) = 0 THEN 0 ELSE STRPOS(SUBSTRING(UPPER(s), CAST(POWER(10, 0) AS BIGINT)), UPPER('roW')) + CAST(POWER(10, 0) AS BIGINT) - 1 END FROM mytable",
 		},
 		{
 			name:     "LOG2 becomes LOG base 2",
@@ -329,9 +329,9 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT ATAN(i), ATAN2(i, i + 2) FROM mytable",
 		},
 		{
-			name:     "TRIM remstr FROM str becomes trim(str, remstr)",
+			name:     "TRIM removes literal substring repetitions",
 			input:    "SELECT TRIM(s FROM 'first row') AS s FROM mytable",
-			expected: "SELECT TRIM('first row', s) AS s FROM mytable",
+			expected: "SELECT REGEXP_REPLACE(REGEXP_REPLACE('first row', '^(?:' || REGEXP_ESCAPE(s) || ')+', ''), '(?:' || REGEXP_ESCAPE(s) || ')+$', '') AS s FROM mytable",
 		},
 		{
 			name:     "GROUP BY wraps non-grouped columns",

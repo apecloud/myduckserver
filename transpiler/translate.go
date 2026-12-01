@@ -861,21 +861,31 @@ def rewrite_mysql_for_duckdb(node):
                     this="format",
                     expressions=[exp.Literal.string(spec), value],
                 )
-    # MySQL BIT_LENGTH is 8 * byte length, not character length.
+    def mysql_bytes(value):
+        return exp.Anonymous(this="__sys__.mysql_bytes", expressions=[value.transform(rewrite_mysql_for_duckdb)])
     if isinstance(node, exp.BitLength):
-        return exp.Mul(
-            this=exp.Anonymous(
-                this="octet_length",
-                expressions=[exp.Cast(this=node.this, to=exp.DataType.build("TEXT"))],
-            ),
-            expression=exp.Literal.number(8),
-        )
-    # MySQL OCTET_LENGTH is bytes. DuckDB STRLEN counts characters.
+        length = exp.Anonymous(this="octet_length", expressions=[mysql_bytes(node.this)])
+        return exp.Mul(this=length, expression=exp.Literal.number(8))
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "OCTET_LENGTH" and node.expressions:
-        return exp.Anonymous(this="octet_length", expressions=[node.expressions[0]])
-    # MySQL UNHEX -> DuckDB from_hex.
+        return exp.Anonymous(this="octet_length", expressions=[mysql_bytes(node.expressions[0])])
     if isinstance(node, exp.Unhex):
-        return exp.Anonymous(this="from_hex", expressions=[node.this])
+        return exp.Try(this=exp.Anonymous(this="from_hex", expressions=[exp.cast(node.this, "TEXT")]))
+    if isinstance(node, exp.StrPosition) and node.args.get("position"):
+        node.set("position", exp.cast(node.args["position"].transform(rewrite_mysql_for_duckdb), "BIGINT"))
+    if isinstance(node, exp.Trim) and node.expression is not None:
+        # MySQL trims repetitions of the whole substring. Escape it before
+        # building the prefix/suffix regex so punctuation stays literal.
+        rem = exp.Anonymous(this="regexp_escape", expressions=[node.expression])
+        value = node.this
+        direction = node.args.get("position")
+        for side in ("LEADING", "TRAILING"):
+            if direction not in (None, "BOTH", side):
+                continue
+            prefix, suffix = ("^(?:", ")+") if side == "LEADING" else ("(?:", ")+$")
+            pattern = exp.DPipe(this=exp.DPipe(this=exp.Literal.string(prefix), expression=rem.copy()),
+                                expression=exp.Literal.string(suffix))
+            value = exp.Anonymous(this="regexp_replace", expressions=[value, pattern, exp.Literal.string("")])
+        return value
     def _as_text(e):
         if isinstance(e, exp.Cast):
             return e
@@ -890,24 +900,14 @@ def rewrite_mysql_for_duckdb(node):
         bits = int(length.this) if isinstance(length, exp.Literal) and length.is_int else 256
         fn = {224: "sha224", 256: "sha256", 384: "sha384", 512: "sha512"}.get(bits, "sha256")
         return exp.Anonymous(this=fn, expressions=[_as_text(node.this)])
-    # MySQL ASCII is the first byte, not the Unicode code point.
     if isinstance(node, exp.Ascii):
-        return exp.Anonymous(
-            this="get_byte",
-            expressions=[
-                exp.Cast(this=node.this, to=exp.DataType.build("BLOB")),
-                exp.Literal.number(0),
-            ],
-        )
-    # MySQL CHAR(n, ...) concatenates code points. DuckDB CHR takes one argument.
-    if isinstance(node, exp.Chr):
-        args = list(node.expressions or [])
-        if not args:
-            return node
-        chrs = [exp.Anonymous(this="chr", expressions=[a]) for a in args]
-        if len(chrs) == 1:
-            return chrs[0]
-        return exp.Anonymous(this="concat", expressions=chrs)
+        digits = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.this)])
+        first = exp.Substring(this=digits, start=exp.Literal.number(1), length=exp.Literal.number(2))
+        return exp.cast(exp.DPipe(this=exp.Literal.string("0x0"), expression=first), "INT")
+    if isinstance(node, exp.Chr) and not node.args.get("charset"):
+        words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a.transform(rewrite_mysql_for_duckdb)])
+                 for a in node.expressions]
+        return exp.Anonymous(this="from_hex", expressions=[exp.Anonymous(this="concat", expressions=words)])
     # MySQL JSON_PRETTY -> DuckDB json_pretty on JSON values.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY" and node.expressions:
         return exp.Anonymous(

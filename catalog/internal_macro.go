@@ -39,6 +39,23 @@ func (v *InternalMacro) LogicalName() string {
 var InternalMacros = []InternalMacro{
 	{
 		Schema: SchemaNameSYS,
+		Name:   "mysql_bytes",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v"},
+			DDL: `if(typeof(v) = 'BLOB', cast(v AS BLOB), encode(cast(v AS VARCHAR)))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_char_hex",
+		Definitions: []MacroDefinition{{
+			Params: []string{"n"},
+			// CHAR emits each integer as one to four big-endian bytes.
+			DDL: `hex(from_hex(hex(cast(n AS BIGINT) & 4294967295)))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
 		Name:   "mysql_truth",
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},
