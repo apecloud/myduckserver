@@ -56,6 +56,7 @@ const (
 type ConvertedStatement struct {
 	String             string
 	OriginalString     string
+	grafanaTemplate    string
 	AST                tree.Statement
 	Tag                string
 	PgParsable         bool
@@ -70,6 +71,7 @@ func (cs ConvertedStatement) WithQueryString(queryString string) ConvertedStatem
 	return ConvertedStatement{
 		String:             queryString,
 		OriginalString:     cs.OriginalString,
+		grafanaTemplate:    cs.grafanaTemplate,
 		AST:                cs.AST,
 		Tag:                cs.Tag,
 		PgParsable:         cs.PgParsable,

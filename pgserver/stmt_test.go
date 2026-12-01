@@ -2,8 +2,11 @@ package pgserver
 
 import (
 	"database/sql"
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 )
 
@@ -259,4 +262,46 @@ func TestPGCatalogOrdinaryQueries(t *testing.T) {
 			require.Equal(t, 7, column)
 		}
 	})
+}
+
+func TestGrafanaParseIdentLiteral(t *testing.T) {
+	for input, want := range map[string][]string{
+		"SomeTable": {"sometable"}, ` "Case.Schema" . "A""b" `: {"Case.Schema", `A"b`},
+		`select.a$1.ÉFoo`: {"select", "a$1", "Éfoo"}, `"a'b"`: {"a'b"},
+	} {
+		got, err := parseIdentLiteral(input)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+	for _, input := range []string{"", `""`, `"unfinished`, ".a", "a.", "a..b", "2a", "a+b", "a b", "\va", "a/*x*/", "a--x"} {
+		_, _, err := rewriteGrafanaSelect("SELECT parse_ident('"+input+"')", nil)
+		var pgErr *pgconn.PgError
+		require.ErrorAs(t, err, &pgErr)
+		require.Equal(t, "22023", pgErr.Code)
+	}
+	for _, query := range []string{`SELECT parse_ident($1)`, `SELECT parse_ident(name) FROM t`,
+		`SELECT 'parse_ident(''x'')'`, `SELECT other.parse_ident('X')`, `SELECT parse_ident('a', false)`,
+		`SELECT x FROM (VALUES (1)) AS quote_ident(x)`, `SELECT x FROM (VALUES (1)) quote_ident(x)`,
+		`WITH t AS (SELECT 1), quote_ident(x) AS (SELECT 2) SELECT * FROM quote_ident`} {
+		got, _, err := rewriteGrafanaSelect(query, nil)
+		require.NoError(t, err)
+		require.Equal(t, query, got)
+	}
+}
+
+func TestGrafanaSearchPathMatch(t *testing.T) {
+	sqlBytes, err := os.ReadFile("testdata/grafana/showTables.sql")
+	require.NoError(t, err)
+	query := string(sqlBytes)
+	rewritten, matched, err := rewriteGrafanaSelect(strings.ReplaceAll(query, "generate_series(", "GENERATE_SERIES /* compatibility */ ("), nil)
+	require.NoError(t, err)
+	require.True(t, matched)
+	require.Equal(t, 2, strings.Count(rewritten, "IN (SELECT unnest("))
+	for _, other := range []string{strings.ReplaceAll(query, " s\n", " s WHERE false\n"),
+		strings.ReplaceAll(query, "'search_path'", "'SEARCH_PATH'"), strings.ReplaceAll(query, "trim(s[i])", `trim("S"[i])`),
+		"SELECT $sql$" + query + "$sql$"} {
+		_, matched, err := rewriteGrafanaSelect(other, nil)
+		require.NoError(t, err)
+		require.False(t, matched)
+	}
 }
