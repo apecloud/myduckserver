@@ -15,8 +15,8 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, e.Close()) })
 
-	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16), bin BLOB)")
-	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b', 'b'), (2, 'a', 'a'), (3, 'a', NULL)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16), bin BLOB, v VARCHAR(16))")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b', 'b', '1x'), (2, 'a', 'a', '0x'), (3, 'a', NULL, NULL)")
 
 	tests := []struct {
 		name, query string
@@ -52,6 +52,11 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			"FIELD binary strings",
 			"SELECT FIELD('never', bin, 'other'), FIELD('A', bin, 'A'), FIELD(bin, 'a', 'b') FROM t ORDER BY i",
 			[]sql.Row{{0, 2, 2}, {0, 2, 1}, {0, 2, 0}},
+		},
+		{
+			"XOR parenthesized NOT",
+			"SELECT v XOR NOT v, v XOR (NOT v) FROM t ORDER BY i",
+			[]sql.Row{{true, true}, {true, true}, {nil, nil}},
 		},
 	}
 	for _, tc := range tests {

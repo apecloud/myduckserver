@@ -592,6 +592,7 @@ def rewrite_mysql_for_duckdb(node):
     if isinstance(node, exp.Xor):
         # Boolean inequality is XOR, including its NULL propagation.
         def truth(e):
+            e = e.unnest()
             if isinstance(e, exp.Not):
                 return exp.Not(this=exp.paren(truth(e.this)))
             return exp.paren(exp.NEQ(this=exp.Anonymous(this="__sys__.mysql_number", expressions=[e.transform(rewrite_mysql_for_duckdb)]), expression=exp.Literal.number(0)))
