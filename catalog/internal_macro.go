@@ -71,7 +71,7 @@ var InternalMacros = []InternalMacro{
 		Definitions: []MacroDefinition{{
 			Params: []string{"v"},
 			DDL: `coalesce(try_cast(v AS DOUBLE),
-				try_cast(regexp_extract(cast(v AS VARCHAR), '^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
+				try_cast(regexp_extract(decode(__sys__.mysql_bytes(v), 'replace'), '^\s*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
 				if(v IS NULL, NULL, 0))`,
 		}},
 	},
@@ -79,23 +79,18 @@ var InternalMacros = []InternalMacro{
 		Schema: SchemaNameSYS,
 		Name:   "mysql_field",
 		Definitions: []MacroDefinition{{
-			Params: []string{"needle", "items"},
-			// Keep exact numeric comparisons when all arguments are numeric. MySQL
-			// compares all-string arguments as bytes when any string is binary.
-			// A mixed list of strings and numbers compares as doubles.
+			Params: []string{"needle", "items", "arg_types"},
+			// MySQL chooses one comparison mode for the whole expression, even on
+			// rows where a typed column is NULL. Untyped NULL literals are neutral.
 			DDL: `coalesce(CASE
 				WHEN needle IS NULL THEN 0
-				WHEN variant_typeof(needle) = 'VARCHAR' AND
-					list_bool_and(list_transform(items, v -> v IS NULL OR variant_typeof(v) = 'VARCHAR'))
+				WHEN list_has_all(['VARCHAR', typeof(NULL)], arg_types)
 				THEN list_position(list_transform(items, v -> lower(cast(v AS VARCHAR))), lower(cast(needle AS VARCHAR)))
-				WHEN variant_typeof(needle) IN ('VARCHAR', 'BLOB') AND
-					list_bool_and(list_transform(items, v -> v IS NULL OR variant_typeof(v) IN ('VARCHAR', 'BLOB')))
+				WHEN list_has_all(['VARCHAR', 'BLOB', typeof(NULL)], arg_types)
 				THEN list_position(list_transform(items, v -> __sys__.mysql_bytes(v)), __sys__.mysql_bytes(needle))
-				WHEN variant_typeof(needle) NOT IN ('VARCHAR', 'BLOB') AND
-					NOT list_bool_or(list_transform(items, v -> variant_typeof(v) IN ('VARCHAR', 'BLOB')))
+				WHEN NOT list_has_any(['VARCHAR', 'BLOB'], arg_types)
 				THEN list_position(list_transform(items, v -> v = needle), true)
-				ELSE list_position(list_transform(items, v -> __sys__.mysql_number(cast(v AS VARCHAR))),
-					__sys__.mysql_number(cast(needle AS VARCHAR)))
+				ELSE list_position(list_transform(items, v -> __sys__.mysql_number(v)), __sys__.mysql_number(needle))
 			END, 0)`,
 		}},
 	},

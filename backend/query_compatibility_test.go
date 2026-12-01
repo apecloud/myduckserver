@@ -18,6 +18,9 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE t (i INT PRIMARY KEY, s VARCHAR(16), bin BLOB, v VARCHAR(16))")
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO t VALUES (1, 'b', 'b', '1x'), (2, 'a', 'a', '0x'), (3, 'a', NULL, NULL)")
 
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE field_inputs (i INT PRIMARY KEY, b BLOB, n INT)")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO field_inputs VALUES (1, '01', 2), (2, '01', NULL), (3, UNHEX('0931'), NULL)")
+
 	tests := []struct {
 		name, query string
 		want        []sql.Row
@@ -57,6 +60,16 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			"XOR parenthesized NOT",
 			"SELECT v XOR NOT v, v XOR (NOT v) FROM t ORDER BY i",
 			[]sql.Row{{true, true}, {true, true}, {nil, nil}},
+		},
+		{
+			"FIELD nullable numeric column",
+			"SELECT i, FIELD('1', b, n) FROM field_inputs WHERE i <= 2 ORDER BY i",
+			[]sql.Row{{1, 1}, {2, 1}},
+		},
+		{
+			"FIELD numeric comparison uses raw bytes",
+			"SELECT FIELD(1, b), FIELD(0, b) FROM field_inputs WHERE i = 3",
+			[]sql.Row{{1, 0}},
 		},
 		{
 			"derived UNION ALL group by source columns",

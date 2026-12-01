@@ -196,7 +196,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "FIELD retains input types for comparison",
 			input:    "SELECT FIELD(i, '1', '2', '3') FROM mytable",
-			expected: "SELECT __SYS__.MYSQL_FIELD(CAST(i AS VARIANT), [CAST('1' AS VARIANT), CAST('2' AS VARIANT), CAST('3' AS VARIANT)]) FROM mytable",
+			expected: "SELECT __SYS__.MYSQL_FIELD(CAST(i AS VARIANT), [CAST('1' AS VARIANT), CAST('2' AS VARIANT), CAST('3' AS VARIANT)], [TYPEOF(i), TYPEOF('1'), TYPEOF('2'), TYPEOF('3')]) FROM mytable",
 		},
 		{
 			name:     "ADDDATE interval becomes date plus interval",
