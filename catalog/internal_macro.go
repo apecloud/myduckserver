@@ -38,6 +38,89 @@ func (v *InternalMacro) LogicalName() string {
 
 var InternalMacros = []InternalMacro{
 	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_bytes",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v"},
+			DDL: `if(typeof(v) = 'BLOB' OR (typeof(v) = 'VARIANT' AND variant_typeof(cast(v AS VARIANT)) = 'BLOB'),
+				cast(v AS BLOB), encode(cast(v AS VARCHAR)))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_trim_result",
+		Definitions: []MacroDefinition{{
+			Params: []string{"trimmed", "v"},
+			// In the type argument of cast_to_type, v || v binds to BLOB for
+			// two BLOB operands and VARCHAR for other non-NULL scalar types.
+			DDL: `cast_to_type(if(typeof(v) = 'BLOB', cast(trimmed AS VARIANT), cast(decode(trimmed) AS VARIANT)),
+				coalesce(v || v, ''))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_trim",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v", "rem", "pattern"},
+			// The pattern is anchored at whole-byte boundaries. A text source
+			// requires a valid UTF-8 removal string; a binary source accepts any bytes.
+			DDL: `__sys__.mysql_trim_result(from_hex(regexp_replace(
+				hex(__sys__.mysql_bytes(v)),
+				format(pattern, if(typeof(v) = 'BLOB', hex(__sys__.mysql_bytes(rem)),
+					hex(decode(__sys__.mysql_bytes(rem))))), '', 'g')), v)`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_char_hex",
+		Definitions: []MacroDefinition{{
+			Params: []string{"n"},
+			// CHAR emits each integer as one to four big-endian bytes.
+			DDL: `hex(from_hex(hex(cast(n AS BIGINT) & 4294967295)))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_decode_utf8",
+		Definitions: []MacroDefinition{{
+			Params: []string{"bytes"},
+			// Evaluate the input once. TRY on the element also accepts inputs
+			// produced by a scalar subquery or a volatile expression.
+			DDL: `list_transform([bytes], b -> try(decode(b)))[1]`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_number",
+		Definitions: []MacroDefinition{{
+			Params: []string{"v"},
+			DDL: `coalesce(try_cast(v AS DOUBLE),
+				try_cast(regexp_extract(decode(__sys__.mysql_bytes(v), 'replace'), '^[[:space:]]*[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?') AS DOUBLE),
+				if(v IS NULL, NULL, 0))`,
+		}},
+	},
+	{
+		Schema: SchemaNameSYS,
+		Name:   "mysql_field",
+		Definitions: []MacroDefinition{{
+			Params: []string{"needle", "items", "arg_types"},
+			// MySQL chooses one comparison mode for the whole expression, even on
+			// rows where a typed column is NULL. Untyped NULL literals are neutral.
+			// Bind the inputs once outside the lambda so scalar subqueries and
+			// volatile values can be compared more than once without rerunning them.
+			DDL: `list_transform([{'needle': needle, 'items': items, 'types': arg_types}], args -> coalesce(CASE
+				WHEN args['needle'] IS NULL THEN 0
+				WHEN list_has_all(['VARCHAR', typeof(NULL)], args['types'])
+				THEN list_position(list_transform(args['items'], v -> lower(cast(v AS VARCHAR))), lower(cast(args['needle'] AS VARCHAR)))
+				WHEN list_has_all(['VARCHAR', 'BLOB', typeof(NULL)], args['types'])
+				THEN list_position(list_transform(args['items'], v -> __sys__.mysql_bytes(v)), __sys__.mysql_bytes(args['needle']))
+				WHEN NOT list_has_any(['VARCHAR', 'BLOB'], args['types'])
+				THEN list_position(list_transform(args['items'], v -> v = args['needle']), true)
+				ELSE list_position(list_transform(args['items'], v -> __sys__.mysql_number(v)), __sys__.mysql_number(args['needle']))
+			END, 0))[1]`,
+		}},
+	},
+	{
 		Schema:       "information_schema",
 		Name:         "_pg_expandarray",
 		IsTableMacro: true,

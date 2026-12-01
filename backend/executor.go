@@ -433,7 +433,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 		// SQLGlot cannot translate MySQL's `TABLE t` into DuckDB's `FROM t` - it produces `"table" AS t` instead.
 		duckSQL = `FROM ` + catalog.ConnectIdentifiersANSI(n.Database().Name(), n.Name())
 	default:
-		duckSQL, err = transpiler.TranslateWithSQLGlot(queryForTranslation(ctx))
+		duckSQL, err = transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
 	}
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
@@ -466,7 +466,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 
 func (b *DuckBuilder) executeDML(ctx *sql.Context, n sql.Node, execer adapter.SQLExecutor, owners ...*stdsql.Conn) (sql.RowIter, error) {
 	// Translate the MySQL query to a DuckDB query
-	duckSQL, err := transpiler.TranslateWithSQLGlot(queryForTranslation(ctx))
+	duckSQL, err := transpiler.TranslateWithSQLGlot(queryForTranslation(ctx, n))
 	if err != nil {
 		return nil, catalog.ErrTranspiler.New(err)
 	}
@@ -602,20 +602,97 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 	return rewritten, nil
 }
 
-// queryForTranslation canonicalizes ANSI-quoted identifiers before SQLGlot
-// reparses the original MySQL query with its default dialect settings.
-func queryForTranslation(ctx *sql.Context) string {
+// queryForTranslation preserves the analyzer's GROUP BY name resolution and
+// canonicalizes ANSI-quoted identifiers for SQLGlot's MySQL dialect.
+func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 	query := ctx.Query()
-	sqlMode := sql.LoadSqlMode(ctx)
-	if !sqlMode.AnsiQuotes() {
+	mode := sql.LoadSqlMode(ctx)
+	if !mode.AnsiQuotes() && (node == nil || !strings.Contains(strings.ToLower(query), "group")) {
 		return query
 	}
 
-	parsed, err := sqlparser.ParseWithOptions(ctx, query, sqlMode.ParserOptions())
+	stmt, err := sqlparser.ParseWithOptions(ctx, query, mode.ParserOptions())
 	if err != nil {
 		return query
 	}
-	return sqlparser.String(parsed)
+	sel, ok := stmt.(sqlparser.SelectStatement)
+	qualified := ok && node != nil && qualifyGroupedSelect(sel, node)
+	if qualified || mode.AnsiQuotes() {
+		return sqlparser.String(stmt)
+	}
+	return query
+}
+
+// Match each FROM subquery to the analyzer scope with the same table alias.
+// Inner and outer SELECTs can use the same names for different grouping keys.
+func qualifyGroupedSelect(stmt sqlparser.SelectStatement, node sql.Node) bool {
+	switch s := stmt.(type) {
+	case *sqlparser.ParenSelect:
+		return qualifyGroupedSelect(s.Select, node)
+	case *sqlparser.SetOp:
+		op, ok := node.(*plan.SetOp)
+		if !ok {
+			return false
+		}
+		left := qualifyGroupedSelect(s.Left, op.Left())
+		right := qualifyGroupedSelect(s.Right, op.Right())
+		return left || right
+	}
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok {
+		return false
+	}
+	var group *plan.GroupBy
+	derived := make(map[string]sql.Node)
+	transform.Inspect(node, func(n sql.Node) bool {
+		switch n := n.(type) {
+		case *plan.SubqueryAlias:
+			derived[strings.ToLower(n.Name())] = n.Child
+			return false
+		case *plan.GroupBy:
+			if group == nil {
+				group = n
+			}
+		}
+		return n != nil
+	})
+
+	changed := false
+	if group != nil && len(sel.GroupBy) == len(group.GroupByExprs) {
+		for i, term := range sel.GroupBy {
+			col, ok := term.(*sqlparser.ColName)
+			field, sourceColumn := group.GroupByExprs[i].(*expression.GetField)
+			if !ok || !col.Qualifier.IsEmpty() || !sourceColumn || field.Table() == "" || !col.Name.EqualString(field.Name()) {
+				continue
+			}
+			// GROUP BY y prefers an input column named y over a projection
+			// alias of the same name. Alias-only terms remain unqualified.
+			for _, projection := range sel.SelectExprs {
+				if alias, ok := projection.(*sqlparser.AliasedExpr); ok && col.Name.Equal(alias.As) {
+					col.Qualifier.Name = sqlparser.NewTableIdent(field.Table())
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	if len(derived) > 0 {
+		sqlparser.Walk(func(n sqlparser.SQLNode) (bool, error) {
+			switch t := n.(type) {
+			case *sqlparser.AliasedTableExpr:
+				sub, ok := t.Expr.(*sqlparser.Subquery)
+				child := derived[strings.ToLower(t.As.String())]
+				if ok && child != nil && qualifyGroupedSelect(sub.Select, child) {
+					changed = true
+				}
+				return false, nil
+			case *sqlparser.Subquery:
+				return false, nil
+			}
+			return true, nil
+		}, sel.From)
+	}
+	return changed
 }
 
 // containsVariable inspects if the plan contains a system or user variable.

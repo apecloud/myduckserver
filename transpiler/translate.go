@@ -131,7 +131,7 @@ def _and_where(where, extra):
         return where
     if where is None:
         return exp.Where(this=extra)
-    return exp.Where(this=exp.And(this=where.this, expression=extra))
+    return exp.Where(this=exp.and_(where.this, extra))
 
 def _match_target(src, tgt_name):
     if not tgt_name:
@@ -589,14 +589,14 @@ def rewrite_mysql_for_duckdb(node):
             new_exprs.append(e.transform(rewrite_mysql_for_duckdb) if e is not None else e)
         rewritten_update.set("expressions", new_exprs)
         return rewritten_update
-    # Nested MySQL XOR is left as the XOR keyword, which DuckDB rejects.
-    # Expand to the equivalent boolean form before generating DuckDB SQL.
     if isinstance(node, exp.Xor):
-        left, right = node.this, node.expression
-        return exp.or_(
-            exp.and_(exp.paren(left), exp.Not(this=exp.paren(right))),
-            exp.and_(exp.Not(this=exp.paren(left)), exp.paren(right)),
-        )
+        # Boolean inequality is XOR, including its NULL propagation.
+        def truth(e):
+            e = e.unnest()
+            if isinstance(e, exp.Not):
+                return exp.Not(this=exp.paren(truth(e.this)))
+            return exp.paren(exp.NEQ(this=exp.Anonymous(this="__sys__.mysql_number", expressions=[e.transform(rewrite_mysql_for_duckdb)]), expression=exp.Literal.number(0)))
+        return exp.NEQ(this=truth(node.this), expression=truth(node.expression))
     # DuckDB has no AUTO_INCREMENT; map it to IDENTITY.
     if isinstance(node, exp.ColumnDef):
         constraints = list(node.args.get("constraints") or [])
@@ -755,10 +755,8 @@ def rewrite_mysql_for_duckdb(node):
         return exp.Anonymous(this="mysql_random_bytes", expressions=[n])
     # MySQL CRC32 is IEEE of the string bytes. DuckDB has no CRC32; use __sys__.mysql_crc32.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "CRC32" and node.expressions:
-        return exp.Anonymous(
-            this="__sys__.mysql_crc32",
-            expressions=[exp.Cast(this=node.expressions[0], to=exp.DataType.build("TEXT"))],
-        )
+        crc = exp.Anonymous(this="__sys__.mysql_crc32", expressions=[exp.cast(node.expressions[0], "TEXT")])
+        return exp.cast(crc, "UBIGINT", dialect="duckdb")
     # MySQL FIND_IN_SET(str, list) -> 1-based index or 0. DuckDB has no native function.
     if isinstance(node, exp.Anonymous) and str(node.this).lower() == "find_in_set" and len(node.expressions) == 2:
         needle, hay = node.expressions
@@ -829,21 +827,21 @@ def rewrite_mysql_for_duckdb(node):
         )
     # MySQL FIELD(str, a, b, ...) is 1-based index or 0.
     if isinstance(node, exp.Anonymous) and str(node.this).lower() == "field" and len(node.expressions) >= 2:
-        needle = node.expressions[0]
-        items = list(node.expressions[1:])
-        return exp.Anonymous(
-            this="coalesce",
-            expressions=[
-                exp.Anonymous(
-                    this="list_position",
-                    expressions=[exp.Array(expressions=items), needle],
-                ),
-                exp.Literal.number(0),
-            ],
-        )
+        args = [arg.transform(rewrite_mysql_for_duckdb) for arg in node.expressions]
+        # Capture the bound types before packing values into a heterogeneous list.
+        types = [exp.Anonymous(this="typeof", expressions=[arg.copy()]) for arg in args]
+        values = [exp.cast(arg, "VARIANT", dialect="duckdb") for arg in args]
+        # SQLGlot emits ARRAY(subquery) for exp.Array when its first item
+        # contains a SELECT. LIST_VALUE keeps every scalar argument in the list.
+        return exp.Anonymous(this="__sys__.mysql_field",
+                             expressions=[values[0], exp.Anonymous(this="list_value", expressions=values[1:]),
+                                          exp.Anonymous(this="list_value", expressions=types)])
     # MySQL ADDDATE/SUBDATE -> date +/- INTERVAL. Bare numbers are days.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("ADDDATE", "DATE_ADD", "SUBDATE", "DATE_SUB") and len(node.expressions) == 2:
         base, delta = node.expressions
+        if isinstance(base, exp.Literal) and base.is_string:
+            target = "DATE" if len(base.this) == 10 else "TIMESTAMP"
+            base = exp.TryCast(this=base, to=exp.DataType.build(target))
         if not isinstance(delta, exp.Interval):
             delta = exp.Interval(this=delta, unit=exp.Var(this="DAY"))
         if str(node.this).upper() in ("ADDDATE", "DATE_ADD"):
@@ -859,21 +857,32 @@ def rewrite_mysql_for_duckdb(node):
                     this="format",
                     expressions=[exp.Literal.string(spec), value],
                 )
-    # MySQL BIT_LENGTH is 8 * byte length, not character length.
+    def mysql_bytes(value):
+        return exp.Anonymous(this="__sys__.mysql_bytes", expressions=[value.transform(rewrite_mysql_for_duckdb)])
     if isinstance(node, exp.BitLength):
-        return exp.Mul(
-            this=exp.Anonymous(
-                this="octet_length",
-                expressions=[exp.Cast(this=node.this, to=exp.DataType.build("TEXT"))],
-            ),
-            expression=exp.Literal.number(8),
-        )
-    # MySQL OCTET_LENGTH is bytes. DuckDB STRLEN counts characters.
+        length = exp.Anonymous(this="octet_length", expressions=[mysql_bytes(node.this)])
+        return exp.Mul(this=length, expression=exp.Literal.number(8))
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "OCTET_LENGTH" and node.expressions:
-        return exp.Anonymous(this="octet_length", expressions=[node.expressions[0]])
-    # MySQL UNHEX -> DuckDB from_hex.
+        return exp.Anonymous(this="octet_length", expressions=[mysql_bytes(node.expressions[0])])
     if isinstance(node, exp.Unhex):
-        return exp.Anonymous(this="from_hex", expressions=[node.this])
+        # A full match yields one hex string (including the empty string).
+        # A non-match yields an empty list, whose first element is NULL.
+        arg = node.this.transform(rewrite_mysql_for_duckdb)
+        matches = exp.Anonymous(this="regexp_extract_all", expressions=[exp.cast(arg, "TEXT"), exp.Literal.string("^[0-9A-Fa-f]*$")])
+        hex_text = exp.Anonymous(this="list_extract", expressions=[matches, exp.Literal.number(1)])
+        return exp.Anonymous(this="from_hex", expressions=[hex_text])
+    if isinstance(node, exp.StrPosition) and node.args.get("position"):
+        node.set("position", exp.cast(node.args["position"].transform(rewrite_mysql_for_duckdb), "BIGINT"))
+    if isinstance(node, exp.Trim) and node.expression is not None:
+        # The needle is hex encoded, so the regex matches whole literal bytes.
+        # A single global replacement handles both ends without repeating the operand.
+        formats = {"LEADING": "^(?:{0})+", "TRAILING": "(?:{0})+$"}
+        fmt = formats.get(node.args.get("position"), "^(?:{0})+|(?:{0})+$")
+        return exp.Anonymous(this="__sys__.mysql_trim", expressions=[
+            node.this.transform(rewrite_mysql_for_duckdb),
+            node.expression.transform(rewrite_mysql_for_duckdb),
+            exp.Literal.string(fmt),
+        ])
     def _as_text(e):
         if isinstance(e, exp.Cast):
             return e
@@ -888,30 +897,26 @@ def rewrite_mysql_for_duckdb(node):
         bits = int(length.this) if isinstance(length, exp.Literal) and length.is_int else 256
         fn = {224: "sha224", 256: "sha256", 384: "sha384", 512: "sha512"}.get(bits, "sha256")
         return exp.Anonymous(this=fn, expressions=[_as_text(node.this)])
-    # MySQL ASCII is the first byte, not the Unicode code point.
     if isinstance(node, exp.Ascii):
-        return exp.Anonymous(
-            this="get_byte",
-            expressions=[
-                exp.Cast(this=node.this, to=exp.DataType.build("BLOB")),
-                exp.Literal.number(0),
-            ],
-        )
-    # MySQL CHAR(n, ...) concatenates code points. DuckDB CHR takes one argument.
+        digits = exp.Anonymous(this="hex", expressions=[mysql_bytes(node.this)])
+        first = exp.Substring(this=digits, start=exp.Literal.number(1), length=exp.Literal.number(2))
+        return exp.cast(exp.DPipe(this=exp.Literal.string("0x0"), expression=first), "BIGINT")
     if isinstance(node, exp.Chr):
-        args = list(node.expressions or [])
-        if not args:
-            return node
-        chrs = [exp.Anonymous(this="chr", expressions=[a]) for a in args]
-        if len(chrs) == 1:
-            return chrs[0]
+        args = [a.transform(rewrite_mysql_for_duckdb) for a in node.expressions]
+        charset = node.args.get("charset")
+        charset = charset.name.lower() if charset else "binary"
+        if charset in ("binary", "utf8", "utf8mb3", "utf8mb4"):
+            words = [exp.Anonymous(this="__sys__.mysql_char_hex", expressions=[a]) for a in args]
+            data = exp.Anonymous(this="from_hex", expressions=[exp.Anonymous(this="concat", expressions=words)])
+            if charset == "binary":
+                return data
+            return exp.Anonymous(this="__sys__.mysql_decode_utf8", expressions=[data])
+        # Preserve the existing character conversion for other USING charsets.
+        chrs = [exp.Anonymous(this="chr", expressions=[exp.cast(a, "INT")]) for a in args]
         return exp.Anonymous(this="concat", expressions=chrs)
-    # MySQL JSON_PRETTY -> DuckDB json_pretty on JSON values.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY" and node.expressions:
-        return exp.Anonymous(
-            this="json_pretty",
-            expressions=[exp.Cast(this=node.expressions[0], to=exp.DataType.build("JSON"))],
-        )
+    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY" and len(node.expressions) == 1:
+        doc = node.expressions[0].transform(rewrite_mysql_for_duckdb)
+        return exp.Anonymous(this="mysql_json_pretty", expressions=[exp.cast(doc, "TEXT")])
     # MySQL JSON_LENGTH counts array entries, object members, and scalars as one.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_LENGTH" and len(node.expressions) in (1, 2):
         target = node.expressions[0]
@@ -956,10 +961,13 @@ def rewrite_mysql_for_duckdb(node):
     # MySQL JSON_KEYS returns NULL on bad JSON. DuckDB json_keys errors.
     if isinstance(node, exp.JSONKeys):
         inner = node.this.transform(rewrite_mysql_for_duckdb) if node.this is not None else node.this
-        return exp.Anonymous(
-            this="json_keys",
-            expressions=[exp.TryCast(this=inner, to=exp.DataType.build("JSON"))],
-        )
+        doc = exp.TryCast(this=inner, to=exp.DataType.build("JSON"))
+        if node.expression is not None:
+            doc = exp.JSONExtract(this=doc, expression=node.expression)
+        keys = exp.Anonymous(this="json_keys", expressions=[doc])
+        return exp.If(this=exp.EQ(this=exp.Anonymous(this="json_type", expressions=[doc.copy()]),
+                                  expression=exp.Literal.string("OBJECT")),
+                      true=exp.Anonymous(this="to_json", expressions=[keys]), false=exp.Null())
     # MySQL accepts YYYYMMDD date strings; DuckDB DATE needs YYYY-MM-DD.
     def _compact_date_literal(e):
         if isinstance(e, exp.Literal) and e.is_string:
@@ -974,54 +982,39 @@ def rewrite_mysql_for_duckdb(node):
             updated.set("this", _compact_date_literal(inner.this))
             return node.__class__(this=updated)
         return node.__class__(this=_compact_date_literal(inner))
-    # MySQL JSON_MERGE is object merge; DuckDB json_merge_patch is the closest builtin.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_MERGE" and len(node.expressions) == 2:
-        a, b = node.expressions
-        return exp.Anonymous(
-            this="json_merge_patch",
-            expressions=[
-                exp.Cast(this=a, to=exp.DataType.build("JSON")),
-                exp.Cast(this=b, to=exp.DataType.build("JSON")),
-            ],
-        )
-    # MySQL JSON_MERGE_PRESERVE concatenates arrays; objects still use merge_patch.
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_MERGE_PRESERVE" and len(node.expressions) == 2:
-        a, b = node.expressions
-        aj = exp.Cast(this=a, to=exp.DataType.build("JSON"))
-        bj = exp.Cast(this=b, to=exp.DataType.build("JSON"))
-        both_arrays = exp.and_(
-            exp.EQ(this=exp.Anonymous(this="json_type", expressions=[aj]), expression=exp.Literal.string("ARRAY")),
-            exp.EQ(this=exp.Anonymous(this="json_type", expressions=[bj]), expression=exp.Literal.string("ARRAY")),
-        )
-        concat = exp.Anonymous(
-            this="to_json",
-            expressions=[
-                exp.Anonymous(
-                    this="list_concat",
-                    expressions=[
-                        exp.Anonymous(this="json_extract", expressions=[aj, exp.Literal.string("$")]),
-                        exp.Anonymous(this="json_extract", expressions=[bj, exp.Literal.string("$")]),
-                    ],
-                )
-            ],
-        )
-        return exp.If(
-            this=both_arrays,
-            true=concat,
-            false=exp.Anonymous(this="json_merge_patch", expressions=[aj, bj]),
-        )
+    if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("JSON_MERGE", "JSON_MERGE_PRESERVE"):
+        docs = [exp.cast(arg.transform(rewrite_mysql_for_duckdb), "TEXT") for arg in node.expressions]
+        return exp.cast(exp.Anonymous(this="mysql_json_merge_preserve", expressions=docs), "JSON")
+    # Numeric MySQL offsets are minutes east of UTC. DuckDB timezone()
+    # accepts IANA names, but does not resolve strings such as "+04:00".
+    if isinstance(node, exp.ConvertTimezone):
+        import re
+        offsets = []
+        for zone in (node.args.get("source_tz"), node.args.get("target_tz")):
+            match = re.fullmatch(r"([+-])(\d\d):([0-5]\d)", zone.this) if isinstance(zone, exp.Literal) and zone.is_string else None
+            if not match:
+                break
+            minutes = int(match[2]) * 60 + int(match[3])
+            minutes *= -1 if match[1] == "-" else 1
+            if not -839 <= minutes <= 840:
+                return exp.Null()
+            offsets.append(minutes)
+        if len(offsets) == 2:
+            ts = exp.TryCast(this=node.args["timestamp"], to=exp.DataType.build("TIMESTAMP"))
+            delta = exp.Interval(this=exp.Literal.string(str(offsets[1] - offsets[0])), unit=exp.Var(this="MINUTE"))
+            return exp.Add(this=ts, expression=delta)
     # MySQL TIME_FORMAT -> DuckDB strftime. %%h is 01-12 like DuckDB %%I.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "TIME_FORMAT" and len(node.expressions) == 2:
         t, fmt = node.expressions
         if isinstance(fmt, exp.Literal) and fmt.is_string:
             fmt = exp.Literal.string(str(fmt.this).replace("%%h", "%%I"))
-        return exp.Anonymous(
-            this="strftime",
-            expressions=[
-                exp.Cast(this=t, to=exp.DataType.build("TIMESTAMP")),
-                fmt,
-            ],
+        value = exp.cast(t, "TEXT")
+        time_on_epoch = exp.Add(
+            this=exp.cast(exp.Literal.string("2000-01-01"), "TIMESTAMP"),
+            expression=exp.TryCast(this=value, to=exp.DataType.build("INTERVAL")),
         )
+        ts = exp.Coalesce(this=exp.TryCast(this=value.copy(), to=exp.DataType.build("TIMESTAMP")), expressions=[time_on_epoch])
+        return exp.Anonymous(this="strftime", expressions=[ts, fmt])
     # MySQL JSON_OVERLAPS: documents share a value. json_contains either way is the closest builtin.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_OVERLAPS" and len(node.expressions) == 2:
         a, b = node.expressions
@@ -1317,7 +1310,7 @@ def rewrite_mysql_for_duckdb(node):
         core = pat.this if isinstance(pat, exp.Paren) else pat
         if not (isinstance(core, exp.Literal) and core.is_string):
             pat = exp.Cast(this=pat, to=exp.DataType.build("TEXT"))
-        return exp.Like(this=this, expression=pat)
+        return exp.Like(this=this, expression=pat, negate=node.args.get("negate"))
     # MySQL TRUE/FALSE are 1/0 in bitwise operators. DuckDB rejects BOOLEAN | INTEGER.
     def _bool_to_int(e):
         if isinstance(e, exp.Boolean):
@@ -1364,100 +1357,76 @@ def rewrite_mysql_for_duckdb(node):
                     false=inner,
                 )
                 return exp.Cast(this=wrapped, to=to)
-    # MySQL allows ORDER BY a non-selected column on a lone aggregate.
-    # The result is one row, so drop the ORDER BY for DuckDB.
-    if isinstance(node, exp.Select) and node.args.get("order") is not None and node.args.get("group") is None:
-        exprs = list(node.expressions or [])
-        def _is_agg_or_lit(e):
-            if e is None or isinstance(e, exp.Star):
-                return False
-            if isinstance(e, exp.Literal):
-                return True
-            # Window aggregates still return one row per input row.
-            if any(isinstance(x, exp.Window) for x in e.walk()):
-                return False
-            return _has_outer_agg(e)
-        if exprs and all(_is_agg_or_lit(e) for e in exprs):
-            updated = node.copy()
-            updated.set("order", None)
-            return updated
-    # MySQL allows SELECT pk, SUM(c) without GROUP BY when ONLY_FULL_GROUP_BY is off.
-    # DuckDB requires the extra columns to be aggregated; ANY_VALUE matches that mode.
-    if isinstance(node, exp.Select) and node.args.get("group") is None:
-        exprs = list(node.expressions or [])
-        def _already_any_value(e):
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return isinstance(inner, exp.Anonymous) and str(inner.this).lower() == "any_value"
-        if exprs and any(_has_outer_agg(e) for e in exprs) and any(not _has_outer_agg(e) for e in exprs):
-            new_exprs = []
-            for e in exprs:
-                if _has_outer_agg(e) or isinstance(e, exp.Star) or _already_any_value(e) or not _has_outer_column(e):
-                    new_exprs.append(e)
-                    continue
-                alias = e.alias if isinstance(e, exp.Alias) else None
-                inner = e.this if isinstance(e, exp.Alias) else e
-                wrapped = exp.Anonymous(this="any_value", expressions=[inner])
-                if alias:
-                    wrapped = exp.alias_(wrapped, alias)
-                new_exprs.append(wrapped)
-            updated = node.copy()
-            updated.set("expressions", new_exprs)
-            return updated
-    # MySQL also allows SELECT s, i GROUP BY i. Wrap non-grouped, non-agg columns.
-    if isinstance(node, exp.Select) and node.args.get("group") is not None:
-        exprs = list(node.expressions or [])
-        group_exprs = list(node.args.get("group").expressions or [])
-        group_keys = set()
-        for g in group_exprs:
-            group_keys.add(g.sql(dialect="duckdb").lower())
-            if isinstance(g, exp.Literal) and g.is_int:
-                group_keys.add(str(int(g.this)))
-        def _already_any_value(e):
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return isinstance(inner, exp.Anonymous) and str(inner.this).lower() == "any_value"
-        def _in_group(e, idx):
-            if str(idx) in group_keys:
-                return True
-            ident = e.sql(dialect="duckdb").lower()
-            if ident in group_keys:
-                return True
-            inner = e.this if isinstance(e, exp.Alias) else e
-            return inner.sql(dialect="duckdb").lower() in group_keys
-        new_exprs = []
-        changed = False
-        for idx, e in enumerate(exprs, 1):
-            if _has_outer_agg(e) or isinstance(e, exp.Star) or _already_any_value(e) or _in_group(e, idx) or not _has_outer_column(e):
-                new_exprs.append(e)
-                continue
-            alias = e.alias if isinstance(e, exp.Alias) else None
-            inner = e.this if isinstance(e, exp.Alias) else e
-            wrapped = exp.Anonymous(this="any_value", expressions=[inner])
-            if alias:
-                wrapped = exp.alias_(wrapped, alias)
-            new_exprs.append(wrapped)
-            changed = True
-        if changed:
-            updated = node.copy()
-            updated.set("expressions", new_exprs)
-            return updated
-    # MySQL HAVING can use SELECT aliases. Substitute the aliased expression.
-    if isinstance(node, exp.Select) and node.args.get("having") is not None:
-        aliases = {}
-        for e in node.expressions or []:
-            if isinstance(e, exp.Alias) and e.alias:
-                aliases[str(e.alias).lower()] = e.this
-        if aliases:
-            def _replace_having_alias(n):
-                if isinstance(n, exp.Column) and not n.table and n.name and n.name.lower() in aliases:
-                    return aliases[n.name.lower()]
-                return n
-            having = node.args.get("having")
-            new_having = having.transform(_replace_having_alias)
-            if new_having is not having:
-                updated = node.copy()
-                updated.set("having", new_having)
-                return updated
     return node
+
+def rewrite_mysql_select(node):
+    group = node.args.get("group")
+    order = node.args.get("order")
+    if order:
+        # MySQL ignores constant sort keys. Preserve integers as column ordinals.
+        order.set("expressions", [key for key in order.expressions
+                                  if not (isinstance(key.this, exp.Literal) and not key.this.is_int)])
+        if not order.expressions:
+            node.set("order", None)
+            order = None
+    projections = node.expressions
+    has_aggregate = any(_has_outer_agg(e) for e in projections)
+    if order and not group and has_aggregate:
+        # An ordinary aggregate with only literal companions returns one row.
+        if all(isinstance(e, exp.Literal) or (_has_outer_agg(e) and not e.find(exp.Window)) for e in projections):
+            node.set("order", None)
+
+    terms = group.expressions if group else []
+    grouped_names = {g.name.lower() for g in terms if isinstance(g, exp.Column)}
+    group_aliases = {g.name.lower() for g in terms if isinstance(g, exp.Column) and not g.table}
+    if group or has_aggregate:
+        group_keys = {g.sql(dialect="duckdb").lower() for g in terms}
+        wrapped_columns = {}
+        for idx, projection in enumerate(projections, 1):
+            inner = projection.unalias()
+            if _has_outer_agg(inner) or not _has_outer_column(inner):
+                continue
+            if (str(idx) in group_keys or projection.alias.lower() in group_aliases
+                    or inner.sql(dialect="duckdb").lower() in group_keys):
+                continue
+            # DuckDB requires non-grouped columns to be aggregated even when
+            # the MySQL analyzer permits this projection.
+            wrapped = exp.AnyValue(this=inner.copy())
+            if isinstance(inner, exp.Column):
+                wrapped_columns[_col_key(inner)] = wrapped
+            inner.replace(wrapped)
+        if order and wrapped_columns:
+            def grouped_order(n):
+                if isinstance(n, exp.Column) and not n.find_ancestor(exp.AggFunc, exp.Subquery):
+                    wrapped = wrapped_columns.get(_col_key(n))
+                    if wrapped is not None:
+                        return wrapped.copy()
+                return n
+            aliases = {e.alias.lower() for e in projections if e.alias}
+            for key in order.expressions:
+                column = key.this.unnest()
+                # A standalone ORDER BY name resolves to its projection alias first.
+                if isinstance(column, exp.Column) and not column.table and column.name.lower() in aliases:
+                    continue
+                key.set("this", key.this.transform(grouped_order))
+
+    having = node.args.get("having")
+    if having is None:
+        return
+    aliases = {e.alias.lower(): e.this for e in node.expressions if isinstance(e, exp.Alias)}
+    def replace_alias(n):
+        if (isinstance(n, exp.Column) and not n.table and n.name.lower() not in grouped_names
+                and not n.find_ancestor(exp.AggFunc, exp.Subquery)):
+            value = aliases.get(n.name.lower())
+            if value is not None:
+                return value.copy()
+        return n
+    predicate = having.this.transform(replace_alias)
+    if not group and not has_aggregate and not _has_outer_agg(predicate):
+        node.set("where", _and_where(node.args.get("where"), predicate))
+        node.set("having", None)
+    else:
+        node.set("having", exp.Having(this=predicate))
 
 def transpile_mysql_to_duckdb(sql: str) -> str:
     import re
@@ -1503,6 +1472,9 @@ def transpile_mysql_to_duckdb(sql: str) -> str:
             return exp.Null()
         return rewrite_mysql_for_duckdb(node)
     tree = trees[0].transform(normalize_mysql_aggregates)
+    # Process inner query scopes before an outer projection copies them.
+    for select in reversed(list(tree.find_all(exp.Select))):
+        rewrite_mysql_select(select)
     tree = tree.transform(rewrite_with_insert_context)
     if isinstance(tree, exp.Insert):
         if was_replace:
