@@ -844,6 +844,9 @@ def rewrite_mysql_for_duckdb(node):
     # MySQL ADDDATE/SUBDATE -> date +/- INTERVAL. Bare numbers are days.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("ADDDATE", "DATE_ADD", "SUBDATE", "DATE_SUB") and len(node.expressions) == 2:
         base, delta = node.expressions
+        if isinstance(base, exp.Literal) and base.is_string:
+            target = "DATE" if len(base.this) == 10 else "TIMESTAMP"
+            base = exp.TryCast(this=base, to=exp.DataType.build(target))
         if not isinstance(delta, exp.Interval):
             delta = exp.Interval(this=delta, unit=exp.Var(this="DAY"))
         if str(node.this).upper() in ("ADDDATE", "DATE_ADD"):
@@ -1010,18 +1013,36 @@ def rewrite_mysql_for_duckdb(node):
             true=concat,
             false=exp.Anonymous(this="json_merge_patch", expressions=[aj, bj]),
         )
+    # Numeric MySQL offsets are minutes east of UTC. DuckDB timezone()
+    # accepts IANA names, but does not resolve strings such as "+04:00".
+    if isinstance(node, exp.ConvertTimezone):
+        import re
+        offsets = []
+        for zone in (node.args.get("source_tz"), node.args.get("target_tz")):
+            match = re.fullmatch(r"([+-])(\d\d):([0-5]\d)", zone.this) if isinstance(zone, exp.Literal) and zone.is_string else None
+            if not match:
+                break
+            minutes = int(match[2]) * 60 + int(match[3])
+            minutes *= -1 if match[1] == "-" else 1
+            if not -839 <= minutes <= 840:
+                return exp.Null()
+            offsets.append(minutes)
+        if len(offsets) == 2:
+            ts = exp.TryCast(this=node.args["timestamp"], to=exp.DataType.build("TIMESTAMP"))
+            delta = exp.Interval(this=exp.Literal.string(str(offsets[1] - offsets[0])), unit=exp.Var(this="MINUTE"))
+            return exp.Add(this=ts, expression=delta)
     # MySQL TIME_FORMAT -> DuckDB strftime. %%h is 01-12 like DuckDB %%I.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "TIME_FORMAT" and len(node.expressions) == 2:
         t, fmt = node.expressions
         if isinstance(fmt, exp.Literal) and fmt.is_string:
             fmt = exp.Literal.string(str(fmt.this).replace("%%h", "%%I"))
-        return exp.Anonymous(
-            this="strftime",
-            expressions=[
-                exp.Cast(this=t, to=exp.DataType.build("TIMESTAMP")),
-                fmt,
-            ],
+        value = exp.cast(t, "TEXT")
+        time_on_epoch = exp.Add(
+            this=exp.cast(exp.Literal.string("2000-01-01"), "TIMESTAMP"),
+            expression=exp.TryCast(this=value, to=exp.DataType.build("INTERVAL")),
         )
+        ts = exp.Coalesce(this=exp.TryCast(this=value.copy(), to=exp.DataType.build("TIMESTAMP")), expressions=[time_on_epoch])
+        return exp.Anonymous(this="strftime", expressions=[ts, fmt])
     # MySQL JSON_OVERLAPS: documents share a value. json_contains either way is the closest builtin.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_OVERLAPS" and len(node.expressions) == 2:
         a, b = node.expressions

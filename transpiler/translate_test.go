@@ -18,6 +18,16 @@ func TestTranslate(t *testing.T) {
 	}{
 
 		{
+			name:     "date string and day count",
+			input:    "SELECT SUBDATE('2020-01-01',1)",
+			expected: "SELECT TRY_CAST('2020-01-01' AS DATE) - INTERVAL 1 DAY",
+		},
+		{
+			name:     "fixed timezone offsets include minutes",
+			input:    "SELECT CONVERT_TZ(ts, '-03:30', '+05:45') FROM t",
+			expected: "SELECT TRY_CAST(ts AS TIMESTAMP) + INTERVAL '555' MINUTE FROM t",
+		},
+		{
 			name:     "grouped projection in sort expression",
 			input:    "SELECT s, i FROM t GROUP BY i ORDER BY SUBSTRING(s, 1, 1)",
 			expected: "SELECT ANY_VALUE(s), i FROM t GROUP BY i ORDER BY SUBSTRING(ANY_VALUE(s), 1, 1) NULLS FIRST",
@@ -261,7 +271,7 @@ func TestTranslate(t *testing.T) {
 		{
 			name:     "TIME_FORMAT becomes strftime",
 			input:    "SELECT TIME_FORMAT(time_col, '%h%p') FROM datetime_table",
-			expected: "SELECT STRFTIME(CAST(time_col AS TIMESTAMP), '%I%p') FROM datetime_table",
+			expected: "SELECT STRFTIME(COALESCE(TRY_CAST(CAST(time_col AS TEXT) AS TIMESTAMP), CAST('2000-01-01' AS TIMESTAMP) + TRY_CAST(CAST(time_col AS TEXT) AS INTERVAL)), '%I%p') FROM datetime_table",
 		},
 		{
 			name:     "SPACE becomes REPEAT",
