@@ -23,8 +23,12 @@ func TestMySQLCachingSHA2Login(t *testing.T) {
 	provider := memory.NewDBProvider()
 	engine := sqle.NewDefault(provider)
 	t.Cleanup(func() { require.NoError(t, engine.Close()) })
-	engine.Analyzer.Catalog.MySQLDb.SetPersister(&MySQLPersister{FilePath: filepath.Join(t.TempDir(), persistFile)})
-	engine.Analyzer.Catalog.MySQLDb.AddRootAccount()
+	accounts := engine.Analyzer.Catalog.MySQLDb
+	accounts.SetPersister(&MySQLPersister{FilePath: filepath.Join(t.TempDir(), persistFile)})
+	accounts.AddRootAccount()
+	editor := accounts.Editor()
+	accounts.AddLockedSuperUser(editor, "locked_user", "%", "test-password")
+	editor.Close()
 	tlsConfig, err := plugin.TLSConfig("", "")
 	require.NoError(t, err)
 	srv, err := server.NewServer(server.Config{
@@ -61,7 +65,6 @@ func TestMySQLCachingSHA2Login(t *testing.T) {
 	for _, statement := range []string{
 		"CREATE USER modern IDENTIFIED WITH caching_sha2_password BY 'test-password'",
 		"CREATE USER existing IDENTIFIED BY 'test-password'",
-		"CREATE USER locked_user IDENTIFIED BY 'test-password' ACCOUNT LOCK",
 	} {
 		_, err = admin.Exec(statement)
 		require.NoError(t, err)
