@@ -55,19 +55,46 @@ var InternalMacros = []InternalMacro{
 		},
 	},
 	{
+		Schema: "pg_catalog",
+		Name:   "format_type",
+		// pg_attribute and the seeded pg_type use PostgreSQL, not DuckDB, type OIDs.
+		Definitions: []MacroDefinition{{Params: []string{"type_oid", "typmod"}, DDL: `CASE type_oid
+    WHEN 16 THEN 'boolean' WHEN 17 THEN 'bytea' WHEN 20 THEN 'bigint' WHEN 21 THEN 'smallint'
+    WHEN 23 THEN 'integer' WHEN 25 THEN 'text' WHEN 700 THEN 'real' WHEN 701 THEN 'double precision'
+    WHEN 1042 THEN 'character' || CASE WHEN typmod >= 4 THEN '(' || (typmod-4) || ')' ELSE '' END
+    WHEN 1043 THEN 'character varying' || CASE WHEN typmod >= 4 THEN '(' || (typmod-4) || ')' ELSE '' END
+    WHEN 1082 THEN 'date' WHEN 1114 THEN 'timestamp without time zone'
+    WHEN 1184 THEN 'timestamp with time zone' WHEN 114 THEN 'json'
+    WHEN 1700 THEN CASE WHEN typmod < 4 THEN 'numeric'
+        ELSE 'numeric(' || ((typmod-4) >> 16) || ',' || ((typmod-4) & 65535) || ')' END
+    ELSE (SELECT typname FROM (SELECT oid AS type_id, typname FROM __sys__.pg_type) t WHERE t.type_id = type_oid) END`}},
+	},
+	{
+		Schema: "pg_catalog",
+		Name:   "pg_get_serial_sequence",
+		// A nextval default in DuckDB does not imply PG sequence ownership.
+		Definitions: []MacroDefinition{{Params: []string{"relation_name", "column_name"}, DDL: "NULL::VARCHAR"}},
+	},
+	{
+		Schema: "pg_catalog",
+		Name:   "pg_get_constraintdef",
+		Definitions: []MacroDefinition{
+			{Params: []string{"constraint_oid"}, DDL: "(SELECT definition FROM (SELECT oid AS definition_oid, definition FROM __sys__.pg_constraint) defs WHERE definition_oid = constraint_oid)"},
+			{Params: []string{"constraint_oid", "pretty_bool"}, DDL: "(SELECT definition FROM (SELECT oid AS definition_oid, definition FROM __sys__.pg_constraint) defs WHERE definition_oid = constraint_oid)"},
+		},
+	},
+	{
 		Schema:       "pg_catalog",
 		Name:         "pg_get_indexdef",
 		IsTableMacro: false,
 		Definitions: []MacroDefinition{
 			{
-				Params: []string{"index_oid"},
-				// Do nothing currently
-				DDL: `''`,
+				Params: []string{"target_oid"},
+				DDL:    `(SELECT sql FROM (SELECT index_oid AS def_oid, sql FROM duckdb_indexes()) defs WHERE def_oid = target_oid)`,
 			},
 			{
-				Params: []string{"index_oid", "column_no", "pretty_bool"},
-				// Do nothing currently
-				DDL: `''`,
+				Params: []string{"target_oid", "column_no", "pretty_bool"},
+				DDL:    `(SELECT terms[column_no] FROM (SELECT indexrelid AS def_oid, terms FROM __sys__.pg_index) defs WHERE def_oid = target_oid)`,
 			},
 		},
 	},
