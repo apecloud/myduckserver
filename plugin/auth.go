@@ -33,7 +33,7 @@ func NewListener(cfg server.Config, lc mysql.ListenerConfig, events server.Serve
 }
 
 // TLSConfig supplies the secure transport required by Vitess for SHA-2 full
-// authentication. A configured key pair supports clients verifying the server.
+// authentication over TCP. A configured key pair supports clients verifying the server.
 // Otherwise, like MySQL's default setup, offer a self-signed certificate.
 func TLSConfig(certFile, keyFile string) (*tls.Config, error) {
 	var cert tls.Certificate
@@ -76,16 +76,15 @@ func (a authServer) DefaultAuthMethodDescription() mysql.AuthMethodDescription {
 	return mysql.CachingSha2Password
 }
 
-// Use Vitess's SHA-2 exchange for existing native-password accounts on TLS.
-// Clients without TLS can still negotiate GMS's original native method.
+// Use Vitess's SHA-2 exchange for native-password accounts on TLS or Unix sockets.
 type nativeSHA2 struct {
 	mysql.AuthMethod
 	native mysql.AuthMethod
 }
 
 func (m nativeSHA2) HandleUser(conn *mysql.Conn, user string) bool {
-	_, secure := conn.Conn.(*tls.Conn)
-	return secure && m.native.HandleUser(conn, user)
+	_, tlsConn := conn.Conn.(*tls.Conn)
+	return (tlsConn || conn.IsUnixSocket()) && m.native.HandleUser(conn, user)
 }
 
 type nativeCredentials struct{ native mysql.AuthMethod }
