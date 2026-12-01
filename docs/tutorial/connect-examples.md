@@ -21,7 +21,7 @@ mysql -h127.0.0.1 -P13306 -uroot
 psql -h 127.0.0.1 -p 15432 -U postgres
 ```
 
-macOS MySQL 9 CLI is not supported yet. Use `mysql-client@8.4` if needed.
+Homebrew MySQL 8.4 and 9 clients can use the MySQL command above with their default TLS settings. MyDuck offers a self-signed certificate at startup. For clients that verify the server identity, start MyDuck with `-mysql-tls-cert` and `-mysql-tls-key` pointing to a certificate and key for its hostname, and configure the client to trust the issuing CA.
 
 ## Python
 
