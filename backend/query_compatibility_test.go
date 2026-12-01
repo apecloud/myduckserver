@@ -58,6 +58,12 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			"SELECT v XOR NOT v, v XOR (NOT v) FROM t ORDER BY i",
 			[]sql.Row{{true, true}, {true, true}, {nil, nil}},
 		},
+		{
+			"derived UNION ALL group by source columns",
+			"SELECT d.i, d.n FROM (SELECT s AS i, COUNT(*) AS n FROM t AS l GROUP BY i " +
+				"UNION ALL SELECT s AS i, COUNT(*) AS n FROM t AS r GROUP BY i) AS d ORDER BY d.i",
+			[]sql.Row{{"a", 1}, {"a", 1}, {"a", 1}, {"a", 1}, {"b", 1}, {"b", 1}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

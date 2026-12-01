@@ -615,7 +615,7 @@ func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 	if err != nil {
 		return query
 	}
-	sel, ok := stmt.(*sqlparser.Select)
+	sel, ok := stmt.(sqlparser.SelectStatement)
 	qualified := ok && node != nil && qualifyGroupedSelect(sel, node)
 	if qualified || mode.AnsiQuotes() {
 		return sqlparser.String(stmt)
@@ -625,7 +625,23 @@ func queryForTranslation(ctx *sql.Context, node sql.Node) string {
 
 // Match each FROM subquery to the analyzer scope with the same table alias.
 // Inner and outer SELECTs can use the same names for different grouping keys.
-func qualifyGroupedSelect(sel *sqlparser.Select, node sql.Node) bool {
+func qualifyGroupedSelect(stmt sqlparser.SelectStatement, node sql.Node) bool {
+	switch s := stmt.(type) {
+	case *sqlparser.ParenSelect:
+		return qualifyGroupedSelect(s.Select, node)
+	case *sqlparser.SetOp:
+		op, ok := node.(*plan.SetOp)
+		if !ok {
+			return false
+		}
+		left := qualifyGroupedSelect(s.Left, op.Left())
+		right := qualifyGroupedSelect(s.Right, op.Right())
+		return left || right
+	}
+	sel, ok := stmt.(*sqlparser.Select)
+	if !ok {
+		return false
+	}
 	var group *plan.GroupBy
 	derived := make(map[string]sql.Node)
 	transform.Inspect(node, func(n sql.Node) bool {
@@ -666,10 +682,8 @@ func qualifyGroupedSelect(sel *sqlparser.Select, node sql.Node) bool {
 			case *sqlparser.AliasedTableExpr:
 				sub, ok := t.Expr.(*sqlparser.Subquery)
 				child := derived[strings.ToLower(t.As.String())]
-				if ok && child != nil {
-					if inner, ok := sub.Select.(*sqlparser.Select); ok && qualifyGroupedSelect(inner, child) {
-						changed = true
-					}
+				if ok && child != nil && qualifyGroupedSelect(sub.Select, child) {
+					changed = true
 				}
 				return false, nil
 			case *sqlparser.Subquery:
