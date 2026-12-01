@@ -33,6 +33,21 @@ func TestMySQLFieldCoercions(t *testing.T) {
 			require.Equal(t, tc.want, got)
 		})
 	}
+	t.Run("volatile lookup value", func(t *testing.T) {
+		query, err := transpiler.TranslateWithSQLGlot("SELECT FIELD(IF(RAND() < 0.5, 1, 2), 1, 2) FROM range(10000)")
+		require.NoError(t, err)
+		rows, err := provider.Storage().Query(query)
+		require.NoError(t, err)
+		defer rows.Close()
+		counts := make(map[int]int)
+		for rows.Next() {
+			var pos int
+			require.NoError(t, rows.Scan(&pos))
+			counts[pos]++
+		}
+		require.NoError(t, rows.Err())
+		require.Equal(t, 10000, counts[1]+counts[2], "FIELD positions: %v", counts)
+	})
 }
 
 func TestMySQLByteFunctionInputs(t *testing.T) {

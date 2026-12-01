@@ -84,6 +84,16 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			[]sql.Row{{"0931", 1, 0}},
 		},
 		{
+			"FIELD scalar subquery as lookup value",
+			"SELECT id, FIELD((SELECT MAX(id) FROM u), id, 2) FROM u ORDER BY id",
+			[]sql.Row{{1, 2}, {2, 1}},
+		},
+		{
+			"FIELD scalar subquery as candidate",
+			"SELECT id, FIELD(id, (SELECT MAX(id) FROM u)) FROM u ORDER BY id",
+			[]sql.Row{{1, 0}, {2, 1}},
+		},
+		{
 			"derived UNION ALL with an empty branch",
 			"SELECT d.i FROM (SELECT s AS i, COUNT(*) AS n FROM t GROUP BY i " +
 				"UNION ALL SELECT s, 1 FROM t WHERE i=0) AS d ORDER BY d.i",

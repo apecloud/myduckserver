@@ -831,8 +831,11 @@ def rewrite_mysql_for_duckdb(node):
         # Capture the bound types before packing values into a heterogeneous list.
         types = [exp.Anonymous(this="typeof", expressions=[arg.copy()]) for arg in args]
         values = [exp.cast(arg, "VARIANT", dialect="duckdb") for arg in args]
+        # SQLGlot emits ARRAY(subquery) for exp.Array when its first item
+        # contains a SELECT. LIST_VALUE keeps every scalar argument in the list.
         return exp.Anonymous(this="__sys__.mysql_field",
-                             expressions=[values[0], exp.Array(expressions=values[1:]), exp.Array(expressions=types)])
+                             expressions=[values[0], exp.Anonymous(this="list_value", expressions=values[1:]),
+                                          exp.Anonymous(this="list_value", expressions=types)])
     # MySQL ADDDATE/SUBDATE -> date +/- INTERVAL. Bare numbers are days.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() in ("ADDDATE", "DATE_ADD", "SUBDATE", "DATE_SUB") and len(node.expressions) == 2:
         base, delta = node.expressions
