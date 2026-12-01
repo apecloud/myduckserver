@@ -431,6 +431,7 @@ func (b *DuckBuilder) executeQuery(ctx *sql.Context, n sql.Node, execer adapter.
 		duckSQL = ctx.Query()
 	case *plan.ResolvedTable:
 		// SQLGlot cannot translate MySQL's `TABLE t` into DuckDB's `FROM t` - it produces `"table" AS t` instead.
+		// Keep the logical database for the relation rewrite below, including temporary tables.
 		duckSQL = `FROM ` + catalog.ConnectIdentifiersANSI(n.Database().Name(), n.Name())
 	default:
 		duckSQL, err = translateDataQuery(ctx, n)
@@ -527,8 +528,7 @@ func (b *DuckBuilder) executeDML(ctx *sql.Context, n sql.Node, execer adapter.SQ
 
 // rewriteObjectRelations keeps GMS's logical shadow tables available for
 // analysis while routing the executed SQL to the durable DuckLake relation.
-// The plan is the source of truth for relation identity, so a bare table name
-// is only routed when it is unambiguous within this statement.
+// The plan is the source of truth for relation identity.
 func (b *DuckBuilder) rewriteObjectRelations(ctx *sql.Context, root sql.Node, query string) (string, error) {
 	execer, conn, _, err := b.executionSnapshot(ctx)
 	if err != nil {
@@ -550,8 +550,31 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 	if b.provider == nil || root == nil {
 		return query, nil
 	}
-	collector := &tableAndFuncCollector{ctx: ctx}
+	subqueryNames := make(map[string]bool)
+	collector := &tableAndFuncCollector{ctx: ctx, subqueryNames: subqueryNames}
 	transform.Walk(collector, root)
+	if len(collector.tables) == 0 {
+		return query, nil
+	}
+	temporaryNames, err := sessionTemporaryTableNames(ctx, execer)
+	if err != nil {
+		return "", err
+	}
+	if len(temporaryNames) > 0 {
+		// The planner can rename a CTE node to the alias at its use site.
+		collectDeclaredCTENames(query, subqueryNames)
+	}
+	if insert, ok := root.(*plan.InsertInto); ok && len(temporaryNames) > 0 {
+		// InsertInto.Children contains only the destination. Include colliding
+		// SELECT sources so a destination's bare route cannot capture them.
+		source := &tableAndFuncCollector{ctx: ctx, subqueryNames: subqueryNames}
+		transform.Walk(source, insert.Source)
+		for _, node := range source.tables {
+			if temporaryNames[strings.ToLower(node.UnderlyingTable().Name())] {
+				collector.tables = append(collector.tables, node)
+			}
+		}
+	}
 	routes := make(map[string]string)
 	bareRoutes := make(map[string]string)
 	bareHasLocal := make(map[string]bool)
@@ -571,19 +594,26 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 		if err != nil {
 			return "", err
 		}
-		if !object {
-			bareHasLocal[strings.ToLower(table.Name())] = true
-			continue
-		}
 		schema := ""
 		if db := node.Database(); db != nil {
 			schema = db.Name()
 		}
 		name := strings.ToLower(table.Name())
+		if !object {
+			bareHasLocal[name] = true
+			if !temporaryNames[name] {
+				continue
+			}
+			// Bare routes apply to the whole statement, so a same-name CTE
+			// or derived table must keep its bare references.
+			if !subqueryNames[name] && schema != "" && strings.EqualFold(schema, ctx.GetCurrentDatabase()) {
+				routes[name] = physical
+			}
+		}
 		if schema != "" {
 			routes[strings.ToLower(schema)+"."+name] = physical
 		}
-		if ambiguousBare[name] {
+		if !object || ambiguousBare[name] {
 			continue
 		}
 		if previous, exists := bareRoutes[name]; exists && previous != physical {
@@ -600,6 +630,25 @@ func (b *DuckBuilder) rewriteObjectRelationsWithSnapshot(
 	}
 	rewritten, _ := RewriteSQLRelations(query, routes)
 	return rewritten, nil
+}
+
+// DuckDB's temporary catalog belongs to the physical connection. Read it
+// through the statement snapshot so transaction-local tables are visible.
+func sessionTemporaryTableNames(ctx *sql.Context, execer adapter.SQLExecutor) (map[string]bool, error) {
+	rows, err := execer.QueryContext(ctx, "SELECT table_name FROM duckdb_tables() WHERE temporary")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		names[strings.ToLower(name)] = true
+	}
+	return names, rows.Err()
 }
 
 func translateDataQuery(ctx *sql.Context, node sql.Node) (string, error) {
@@ -777,9 +826,10 @@ func IsPureDataQuery(ctx *sql.Context, n sql.Node) bool {
 }
 
 type tableAndFuncCollector struct {
-	ctx       *sql.Context
-	functions []sql.FunctionExpression
-	tables    []sql.TableNode
+	ctx           *sql.Context
+	functions     []sql.FunctionExpression
+	tables        []sql.TableNode
+	subqueryNames map[string]bool // Optional, used for local relation routing.
 }
 
 type exprVisitor tableAndFuncCollector
@@ -808,6 +858,14 @@ func (c *tableAndFuncCollector) Visit(n sql.Node) transform.Visitor {
 		return nil
 	} else if tn, ok := n.(sql.TableNode); ok {
 		c.tables = append(c.tables, tn)
+	}
+	if c.subqueryNames != nil {
+		switch node := n.(type) {
+		case *plan.SubqueryAlias:
+			c.subqueryNames[strings.ToLower(node.Name())] = true
+		case *plan.RecursiveCte:
+			c.subqueryNames[strings.ToLower(node.Name())] = true
+		}
 	}
 
 	// Visit expressions to find functions e.g. database() and walk subquery nodes to collect any nested table references
