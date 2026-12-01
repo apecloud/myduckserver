@@ -1444,6 +1444,10 @@ def rewrite_mysql_select(node):
         node.set("having", exp.Having(this=predicate))
 
 def mark_numeric_extrema(tree, schema, db):
+    # A set operation's output types depend on all branches, including expanded stars.
+    if tree.find(exp.SetOperation):
+        return
+
     from sqlglot.errors import OptimizeError, SchemaError
     from sqlglot.optimizer.annotate_types import annotate_types
     from sqlglot.optimizer.qualify import qualify
@@ -1453,11 +1457,6 @@ def mark_numeric_extrema(tree, schema, db):
     try:
         typed = qualify(tree.copy(), schema=schema, db=db, dialect="duckdb", validate_qualify_columns=False)
         annotate_types(typed, schema=schema, dialect="duckdb")
-        # SQLGlot may take a set operation's output types from its first branch.
-        # When branches disagree, keep the original translation for the whole query.
-        for op in typed.find_all(exp.SetOperation):
-            if any(left.type != right.type for left, right in zip(op.this.selects, op.expression.selects)):
-                return
     except (OptimizeError, SchemaError):
         # Leave expressions with unresolved sources to the normal translator.
         return
