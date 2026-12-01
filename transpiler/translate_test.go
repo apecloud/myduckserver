@@ -249,6 +249,11 @@ func TestTranslate(t *testing.T) {
 			expected: "SELECT MYSQL_JSON_PRETTY(CAST(c3 AS TEXT)) FROM jsontable",
 		},
 		{
+			name:     "JSON_PRETTY formats the JSON value returned by JSON_KEYS",
+			input:    "SELECT JSON_PRETTY(JSON_KEYS(j)) FROM t",
+			expected: "SELECT MYSQL_JSON_PRETTY(CAST(CASE WHEN JSON_TYPE(TRY_CAST(j AS JSON)) = 'OBJECT' THEN TO_JSON(JSON_KEYS(TRY_CAST(j AS JSON))) ELSE NULL END AS TEXT)) FROM t",
+		},
+		{
 			name:     "JSON_ARRAYAGG uses DuckDB aggregate",
 			input:    "SELECT c0, JSON_ARRAYAGG(value) FROM t GROUP BY c0",
 			expected: "SELECT c0, JSON_GROUP_ARRAY(value) FROM t GROUP BY c0",

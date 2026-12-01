@@ -911,8 +911,9 @@ def rewrite_mysql_for_duckdb(node):
         # Preserve the existing character conversion for other USING charsets.
         chrs = [exp.Anonymous(this="chr", expressions=[exp.cast(a, "INT")]) for a in args]
         return exp.Anonymous(this="concat", expressions=chrs)
-    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY":
-        return exp.Anonymous(this="mysql_json_pretty", expressions=[exp.cast(node.expressions[0], "TEXT")])
+    if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_PRETTY" and len(node.expressions) == 1:
+        doc = node.expressions[0].transform(rewrite_mysql_for_duckdb)
+        return exp.Anonymous(this="mysql_json_pretty", expressions=[exp.cast(doc, "TEXT")])
     # MySQL JSON_LENGTH counts array entries, object members, and scalars as one.
     if isinstance(node, exp.Anonymous) and str(node.this).upper() == "JSON_LENGTH" and len(node.expressions) in (1, 2):
         target = node.expressions[0]
