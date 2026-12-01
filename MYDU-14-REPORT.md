@@ -79,3 +79,21 @@ The root package passed in 2.090s. All nine SHA-2 wire cases passed, including w
 ## Initial PR verification (r1)
 
 Verified PR head commit `d2359de4120fbedeadfba52c0f6f84b21d395094`. GitHub completed all 21 checks. Twenty passed, including Password Auth, all three client-compatibility jobs and all four binlog replication jobs. The Go job passed `TestMySQLCachingSHA2Login` and failed in `TestQueriesSimple`. Comparing the complete failing test names against the push run for the PR's main parent `660e6b6d` gave exactly the same 38 leaf failures, with zero additions or removals. MYDU-3 tracks the existing query-engine baseline. [PR checks](https://github.com/apecloud/myduckserver/pull/516/checks) · [PR Go log](https://github.com/apecloud/myduckserver/actions/runs/46581539141/job/142417065381) · [main Go log](https://github.com/apecloud/myduckserver/actions/runs/46580400318)
+
+## Pre-merge check for persisted SHA-2 accounts
+
+The macOS Homebrew 9.7.4 client tested two fresh data directories on loopback, using the reviewed PR code and a separately built `3fc4d707` server. Each directory contained its own temporary password. In each case, the creating server ran `CREATE USER u IDENTIFIED WITH caching_sha2_password BY '<temporary password>'`. The account metadata query returned `u   caching_sha2_password`.
+
+For the fresh case, the PR server created and authenticated the account. For the upgrade case, the old server created the account, exited cleanly, and the PR server reopened exactly the same directory. The byte content of `mysql.bin` matched before and after the upgrade and logins.
+
+For each case, the test ran this command twice with the correct and incorrect passwords supplied privately through the client's environment.
+
+```sh
+mysql --no-defaults --no-login-paths --protocol=TCP -h127.0.0.1 -P"$port" -uu \
+  --batch --ssl-mode=REQUIRED -e 'SELECT CURRENT_USER() AS account, 42 AS answer'
+```
+
+| Account created on | Correct password (exit 0) | Incorrect password (exit 1) |
+| --- | --- | --- |
+| PR build | `u@%   42` | `ERROR 1045 (28000): Access denied for user 'u'` |
+| main `3fc4d707`, then restarted on PR | `u@%   42` | `ERROR 1045 (28000): Access denied for user 'u'` |
