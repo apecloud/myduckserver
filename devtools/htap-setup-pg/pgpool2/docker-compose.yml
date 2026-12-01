@@ -1,6 +1,7 @@
 services:
   pgsql:
-    image: postgres:latest
+    # Match MyDuck's PostgreSQL 17 startup parameter set for PGPool.
+    image: postgres:17.7
     container_name: htap-pg
     environment:
       POSTGRES_HOST_AUTH_METHOD: trust
@@ -18,7 +19,7 @@ services:
       retries: 5
 
   pgsql-setup:
-    image: postgres:latest
+    image: postgres:17.7
     container_name: htap-pg-setup
     command: >
       sh -c "
@@ -49,7 +50,7 @@ services:
       retries: 5
   
   pgpool:
-    image: bitnami/pgpool:4.5.4
+    image: bitnamilegacy/pgpool:4.5.4
     container_name: htap-pgpool
     ports:
       - "54321:9999"

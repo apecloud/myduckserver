@@ -12,7 +12,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      GTID_ENABLED: ${{ matrix.GTID_ENABLED }}
     strategy:
+      # Keep both GTID modes observable when one group fails.
+      fail-fast: false
       matrix:
         GTID_ENABLED: [true, false]
         TEST_GROUP: ["Group 1", "Group 2"]

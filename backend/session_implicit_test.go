@@ -146,20 +146,27 @@ func TestImplicitCleanupRegistrationAndDetachAreAtomic(t *testing.T) {
 		sess, ctx, transaction := newFrontendImplicitSession(t)
 		state := sess.implicit
 		require.NotNil(t, state)
+		if iteration == 0 {
+			// Always cover late registration; the remaining iterations race it.
+			ctx.SetTransaction(nil)
+		}
 
 		var callbackCalls atomic.Int32
+		var leaseHeld atomic.Bool
+		leaseHeld.Store(true) // Model the resource owned by the cleanup callback.
 		state.mu.Lock()
 		registerDone := make(chan struct{})
 		go func() {
 			sess.RegisterImplicitTransactionCleanup(ctx, transaction, func() error {
 				callbackCalls.Add(1)
+				leaseHeld.Store(false)
 				return nil
 			})
 			close(registerDone)
 		}()
-		// Let the registration goroutine reach the state-level append lock before
-		// starting the competing detach. The bounded wait below keeps the test
-		// deterministic without depending on a scheduler-specific sleep.
+		// Encourage contention at the append lock, without assuming which
+		// goroutine wins. A late registration runs its callback immediately
+		// instead of adding it to the detached state.
 		for i := 0; i < 8; i++ {
 			runtime.Gosched()
 		}
@@ -186,19 +193,17 @@ func TestImplicitCleanupRegistrationAndDetachAreAtomic(t *testing.T) {
 			t.Fatal("implicit cleanup detach did not finish")
 		}
 
-		state.mu.Lock()
-		callbackCount := len(state.callbacks)
-		cleanupStarted := state.cleanupStarted
-		state.mu.Unlock()
-		if callbackCalls.Load() == 0 {
-			// A registration that loses the race must be rejected completely; it
-			// must not remain queued on the detached marker.
-			require.Zero(t, callbackCount)
-		} else {
-			require.Equal(t, int32(1), callbackCalls.Load())
-			require.True(t, cleanupStarted)
-			require.Equal(t, 1, callbackCount)
-		}
+		require.Equal(t, int32(1), callbackCalls.Load(), "cleanup must run even when registration loses the race")
+		require.False(t, leaseHeld.Load(), "cleanup must release its resource")
+		require.Nil(t, sess.implicit, "the detached marker must not remain armed")
+		require.Nil(t, sess.Session.GetTransaction())
+		require.NoError(t, sess.AutocommitCleanupError())
+
+		// Repeated cleanup must neither retain a lease nor call it twice.
+		ctx.SetTransaction(nil)
+		require.NoError(t, state.run())
+		require.Equal(t, int32(1), callbackCalls.Load())
+		require.False(t, leaseHeld.Load())
 	}
 }
 
