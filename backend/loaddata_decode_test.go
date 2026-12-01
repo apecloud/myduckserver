@@ -6,6 +6,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -79,29 +80,52 @@ func TestDecodeLoadDataFieldLimit(t *testing.T) {
 	require.ErrorContains(t, decodeLoadData(strings.NewReader("\"abcd"), io.Discard, load, 4), "field exceeds max_line_size (4 bytes)")
 }
 
+func TestDecodedLoadDataWritesInvalidCSVOnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "input.pipe")
+	require.NoError(t, syscall.Mkfifo(path, 0600))
+	want := errors.New("upload failed")
+	input := io.MultiReader(strings.NewReader(strings.Repeat("1\n", 20000)), iotest.ErrReader(want))
+	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}
+	var data []byte
+	_, err := streamDecodedLoadData(t.Context(), input, func() {}, load, path, 4, func(context.Context) (stdsql.Result, error) {
+		var readErr error
+		data, readErr = os.ReadFile(path)
+		return nil, readErr
+	})
+	require.ErrorIs(t, err, want)
+	require.True(t, bytes.HasPrefix(data, []byte("\"1\"\n")))
+	require.True(t, bytes.HasSuffix(data, []byte("\n\"x\"!\n")))
+}
+
 func TestDecodedLoadDataAbortsFailedRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "input.pipe")
 	require.NoError(t, syscall.Mkfifo(path, 0600))
 	db, err := stdsql.Open("duckdb", "")
 	require.NoError(t, err)
 	defer db.Close()
-	_, err = db.Exec("CREATE TABLE imported(i INTEGER)")
+	_, err = db.Exec("CREATE TABLE imported(i VARCHAR)")
 	require.NoError(t, err)
 
 	// Supply enough data for DuckDB to start inserting before the source fails.
 	want := errors.New("upload failed")
-	src := io.MultiReader(strings.NewReader(strings.Repeat("123\n", 100000)), iotest.ErrReader(want))
+	src := io.MultiReader(strings.NewReader(strings.Repeat("1234\n", 100000)), iotest.ErrReader(want))
 	load := &plan.LoadData{FieldsTerminatedBy: "\t", LinesTerminatedBy: "\n"}
 	for _, tc := range []struct {
 		name  string
 		input io.Reader
 	}{
 		{"upload error", src},
-		{"oversized field", strings.NewReader(strings.Repeat("123\n", 100000) + "12345")},
+		{"oversized field", strings.NewReader(strings.Repeat("1\n", 100000) + "12345")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := streamDecodedLoadData(t.Context(), tc.input, func() {}, load, path, 4, func(ctx context.Context) (stdsql.Result, error) {
-				return db.ExecContext(ctx, "INSERT INTO imported SELECT * FROM read_csv(?, columns={'i':'INTEGER'}, header=false, parallel=false)", path)
+			var insertErr error
+			_, err := streamDecodedLoadData(t.Context(), tc.input, func() {}, load, path, 4, func(context.Context) (stdsql.Result, error) {
+				// Read to EOF even if the producer cancels, as can happen in autocommit.
+				result, err := db.ExecContext(t.Context(), `INSERT INTO imported FROM read_csv(?,
+					auto_detect=false, header=false, null_padding=true, new_line='\n', sep=',', quote='"',
+					escape='"', nullstr='NULL', allow_quoted_nulls=false, parallel=false, columns={'i':'VARCHAR'})`, path)
+				insertErr = err
+				return result, err
 			})
 			if tc.name == "upload error" {
 				require.ErrorIs(t, err, want)
@@ -111,6 +135,7 @@ func TestDecodedLoadDataAbortsFailedRead(t *testing.T) {
 			var count int
 			require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM imported").Scan(&count))
 			require.Zero(t, count)
+			require.ErrorContains(t, insertErr, "CSV Error")
 		})
 	}
 }

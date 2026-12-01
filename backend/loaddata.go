@@ -273,7 +273,11 @@ func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func
 		if err == nil {
 			err = decodeLoadData(input, pipe, load, maxFieldSize)
 			if err != nil {
-				cancel() // interrupt the statement before publishing EOF
+				cancel()
+				// DuckDB may reach EOF before cancellation takes effect. Even if the
+				// buffered CSV ends inside quotes, a closing quote followed by a
+				// letter or '!' makes this suffix invalid. A closed reader is fine.
+				_, _ = pipe.WriteString("\n\"x\"!\n")
 			}
 			pipe.Close()
 		}
