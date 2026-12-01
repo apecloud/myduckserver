@@ -12,9 +12,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPSQL17Describe(t *testing.T) {
+	testPSQL17Describe(t, "myduck")
+}
+
+func TestPSQL17DescribeMemory(t *testing.T) {
+	testPSQL17Describe(t, "memory")
+}
+
 // Replay the simple-query messages from psql -E. Read text rows as psql does,
 // including the positional fields and the t/f booleans used to choose footers.
-func TestPSQL17Describe(t *testing.T) {
+func testPSQL17Describe(t *testing.T, database string) {
 	raw, err := os.ReadFile("testdata/psql17_describe.sql")
 	require.NoError(t, err)
 	queries := make(map[string]string)
@@ -25,7 +33,7 @@ func TestPSQL17Describe(t *testing.T) {
 	}
 
 	env := testutil.NewTestEnv()
-	env.ExtraArgs = []string{"--address=127.0.0.1"}
+	env.ExtraArgs = []string{"--address=127.0.0.1", "--default-db=" + database}
 	dir := testutil.CreateTestDir(t)
 	t.Cleanup(func() { require.NoError(t, os.RemoveAll(dir)) })
 	require.NoError(t, testutil.StartDuckSqlServer(t, dir, nil, env))
@@ -34,6 +42,10 @@ func TestPSQL17Describe(t *testing.T) {
 	conn, err := pgx.Connect(ctx, "postgresql://postgres@127.0.0.1:"+strconv.Itoa(env.DuckPgPort)+"/postgres")
 	require.NoError(t, err)
 	defer conn.Close(ctx)
+	var currentDatabase string
+	require.NoError(t, conn.QueryRow(ctx, "SELECT current_database()").Scan(&currentDatabase))
+	require.Equal(t, database, currentDatabase)
+
 	exec := func(statement string) {
 		t.Helper()
 		_, err := conn.PgConn().Exec(ctx, statement).ReadAll()
