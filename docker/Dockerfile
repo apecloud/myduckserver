@@ -31,16 +31,14 @@ RUN mkdir -p /downloads && cd /downloads && \
         curl -LJO https://dev.mysql.com/get/Downloads/MySQL-Shell/mysql-shell-9.1.0-linux-glibc2.28-arm-64bit.tar.gz && \
         tar -zxf mysql-shell-9.1.0-linux-glibc2.28-arm-64bit.tar.gz && \
         mv mysql-shell-9.1.0-linux-glibc2.28-arm-64bit mysqlsh && \
-        touch mysql-shell.deb && \
-        ARCH="aarch64"; \
+        touch mysql-shell.deb; \
     else \
         curl -LJO https://dev.mysql.com/get/Downloads/MySQL-Shell/mysql-shell_9.1.0-1debian12_amd64.deb && \
         mv mysql-shell_9.1.0-1debian12_amd64.deb mysql-shell.deb && \
-        mkdir mysqlsh && \
-        ARCH="amd64"; \
+        mkdir mysqlsh; \
     fi && \
-    curl -LJO https://github.com/duckdb/duckdb/releases/download/v1.1.3/duckdb_cli-linux-$ARCH.zip && \
-    unzip duckdb_cli-linux-$ARCH.zip && \
+    curl -fLJO https://github.com/duckdb/duckdb/releases/download/v1.5.6/duckdb_cli-linux-${TARGETARCH}.zip && \
+    unzip duckdb_cli-linux-${TARGETARCH}.zip && \
     chmod +x duckdb
 
 # Build Go application
@@ -111,7 +109,7 @@ RUN useradd --create-home --user-group --shell /bin/bash admin \
 # Ship only the fixed, architecture-matched DuckDB extensions. The service
 # verifies their hashes before loading them, and never downloads extensions at
 # runtime.
-COPY --chown=admin:admin --chmod=644 extensions/duckdb/v1.5.5/linux_${TARGETARCH}/ /usr/local/lib/myduckserver/duckdb-extensions/
+COPY --chown=admin:admin --chmod=644 extensions/duckdb/v1.5.6/linux_${TARGETARCH}/ /usr/local/lib/myduckserver/duckdb-extensions/
 RUN chmod 755 /usr/local/lib/myduckserver /usr/local/lib/myduckserver/duckdb-extensions
 
 USER admin
