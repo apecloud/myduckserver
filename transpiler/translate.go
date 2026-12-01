@@ -633,27 +633,88 @@ def rewrite_mysql_for_duckdb(node):
         value = node.this
         digits = node.args.get("format")
         culture = node.args.get("culture")
-        if isinstance(digits, exp.Literal) and digits.is_int:
-            fmt = "{:,." + str(int(digits.this)) + "f}"
-            formatted = exp.Anonymous(
-                this="format",
-                expressions=[exp.Literal.string(fmt), value],
+        if isinstance(digits, exp.Literal) and digits.is_int and int(digits.this) >= 0:
+            scale = int(digits.this)
+            fixed_format = exp.Literal.string("{:,." + str(scale) + "f}")
+            value_type = exp.Anonymous(this="typeof", expressions=[value.copy()])
+            is_integer = value_type.copy().isin(
+                "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
+                "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT",
+            )
+            is_decimal = exp.Like(this=value_type, expression=exp.Literal.string("DECIMAL%%"))
+
+            # Include the zero suffix in the format string so FORMAT propagates NULL.
+            integer_format = exp.Literal.string("{:,}")
+            if scale > 0:
+                integer_format = exp.Anonymous(
+                    this="concat",
+                    expressions=[
+                        exp.Literal.string("{:,}."),
+                        exp.Anonymous(this="repeat", expressions=[exp.Literal.string("0"), digits.copy()]),
+                    ],
+                )
+            numeric_format = exp.Case(
+                ifs=[exp.If(this=is_integer, true=integer_format)],
+                default=fixed_format,
+            )
+            numeric_formatted = exp.Anonymous(this="format", expressions=[numeric_format, value.copy()])
+            # DuckDB binds ROUND even in an unused CASE branch. Select a struct
+            # field by type so ROUND sees the original DECIMAL or an integer zero.
+            round_input = exp.Anonymous(this="struct_extract", expressions=[
+                exp.Struct(expressions=[
+                    exp.PropertyEQ(this=exp.to_identifier("num"), expression=value.copy()),
+                    exp.PropertyEQ(this=exp.to_identifier("zero"), expression=exp.Literal.number(0)),
+                ]),
+                exp.If(this=is_decimal.copy(), true=exp.Literal.string("num"), false=exp.Literal.string("zero")),
+            ])
+            rounded = exp.Cast(
+                this=exp.Anonymous(this="round", expressions=[round_input, digits.copy()]),
+                to=exp.DataType.build("TEXT"),
+            )
+            rounded_text = exp.to_identifier("rounded_text")
+            decimal_formatted = exp.Anonymous(
+                this="split_part", expressions=[rounded_text.copy(), exp.Literal.string("."), exp.Literal.number(1)],
+            )
+            # A DECIMAL has at most 38 digits, hence at most 12 grouping separators.
+            for _ in range(12):
+                decimal_formatted = exp.Anonymous(
+                    this="regexp_replace",
+                    expressions=[
+                        decimal_formatted, exp.Literal.string(r"(\d+)(\d{3})(,|$)"),
+                        exp.Literal.string(r"\1,\2\3"),
+                    ],
+                )
+            if scale > 0:
+                fraction = exp.Anonymous(
+                    this="split_part", expressions=[rounded_text.copy(), exp.Literal.string("."), exp.Literal.number(2)],
+                )
+                fraction = exp.Anonymous(this="rpad", expressions=[fraction, digits.copy(), exp.Literal.string("0")])
+                decimal_formatted = exp.DPipe(
+                    this=exp.DPipe(this=decimal_formatted, expression=exp.Literal.string(".")),
+                    expression=fraction,
+                )
+            # Both parts must come from the same row's rounded value, even for RAND().
+            decimal_formatted = exp.Anonymous(this="list_extract", expressions=[
+                exp.Transform(
+                    this=exp.Array(expressions=[rounded]),
+                    expression=exp.Lambda(this=decimal_formatted, expressions=[rounded_text]),
+                ),
+                exp.Literal.number(1),
+            ])
+            formatted = exp.Case(
+                ifs=[exp.If(this=is_decimal, true=decimal_formatted)], default=numeric_formatted,
             )
         else:
-            formatted = exp.Anonymous(
-                this="format",
+            # DuckDB does not bind ROUND(DECIMAL, column). Keep the dynamic format.
+            format_expr = exp.Anonymous(
+                this="concat",
                 expressions=[
-                    exp.Anonymous(
-                        this="concat",
-                        expressions=[
-                            exp.Literal.string("{:,."),
-                            exp.Cast(this=digits, to=exp.DataType.build("TEXT")),
-                            exp.Literal.string("f}"),
-                        ],
-                    ),
-                    value,
+                    exp.Literal.string("{:,."),
+                    exp.Cast(this=digits, to=exp.DataType.build("TEXT")),
+                    exp.Literal.string("f}"),
                 ],
             )
+            formatted = exp.Anonymous(this="format", expressions=[format_expr, value])
         if isinstance(culture, exp.Literal) and culture.is_string:
             loc = str(culture.this).lower().replace("-", "_")
             prefix = loc.split("_", 1)[0]
