@@ -2744,6 +2744,26 @@ func TestReadOnly(t *testing.T) {
 	enginetest.TestReadOnly(t, NewDefaultDuckHarness(), true /* testStoredProcedures */)
 }
 
+func TestViewLookupFallsBackToSessionRegistry(t *testing.T) {
+	h := NewDefaultDuckHarness()
+	engine, err := h.NewEngine(t)
+	require.NoError(t, err)
+	defer engine.Close()
+	ctx := h.NewContext()
+	ctx.SetCurrentDatabase("mydb")
+
+	const lookup = "SELECT 1 FROM session_only"
+	_, err = engine.AnalyzeQuery(ctx, lookup)
+	require.True(t, sql.ErrTableNotFound.Is(err), "%v", err)
+	const definition = "SELECT 47 AS session_marker"
+	node, err := engine.AnalyzeQuery(ctx, definition)
+	require.NoError(t, err)
+	view := plan.NewSubqueryAlias("session_only", definition, node).AsView("CREATE VIEW session_only AS " + definition)
+	require.NoError(t, ctx.GetViewRegistry().Register("mydb", view))
+	_, err = engine.AnalyzeQuery(ctx, lookup)
+	require.NoError(t, err)
+}
+
 func TestViews(t *testing.T) {
 	// patch view query tests since the slight difference in output format
 	replaceQueryTestByQuery(queries.ViewTests, "select * from information_schema.views where table_schema = 'mydb' order by table_name", queries.QueryTest{
