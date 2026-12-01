@@ -2923,6 +2923,27 @@ func RunTestColumnDefaults(t *testing.T, harness enginetest.Harness) {
 	})
 }
 
+func TestTemporaryTableDefaultCollation(t *testing.T) {
+	enginetest.TestScript(t, NewDefaultDuckHarness(), queries.ScriptTest{
+		Name: "temporary table retains existing column collation",
+		SetUpScript: []string{
+			"CREATE TEMPORARY TABLE tmp84 (v VARCHAR(12)) COLLATE=utf8mb4_general_ci",
+		},
+		Assertions: []queries.ScriptTestAssertion{
+			{
+				Query:    "ALTER TABLE tmp84 COLLATE utf8mb4_bin",
+				Expected: []sql.Row{{types.NewOkResult(0)}},
+			},
+			{
+				Query: "SHOW CREATE TABLE tmp84",
+				Expected: []sql.Row{{"tmp84", "CREATE TABLE `tmp84` (\n" +
+					"  `v` varchar(12) COLLATE utf8mb4_general_ci\n" +
+					") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"}},
+			},
+		},
+	})
+}
+
 func TestAlterTable(t *testing.T) {
 
 	harness := NewDefaultDuckHarness()
@@ -2968,8 +2989,6 @@ func TestAlterTable(t *testing.T) {
 		"create table t35 (i bigint primary key, s varchar(20), s2 varchar(20))",
 		// skip "drop column prevents foreign key violations" since foreign keys are not supported
 		"create table t36 (i bigint primary key, j varchar(20))",
-		// skip "ALTER TABLE does not change column collations"
-		"CREATE TABLE test1 (v1 VARCHAR(200), v2 ENUM('a'), v3 SET('a'));",
 		// skip "ALTER TABLE MODIFY column with UNIQUE KEY" since duckdb has more strict rules for modifying columns with constraints
 		"CREATE table test (pk int primary key, uk int unique)",
 		// skip "ALTER TABLE MODIFY column making UNIQUE" due to differences in error messages

@@ -25,9 +25,11 @@ type Table struct {
 
 	// Whether the table has a physical primary key.
 	hasPrimaryKey bool
+	temporary     bool
 }
 
 type ExtraTableInfo struct {
+	Collation  sql.CollationID `json:"collation,omitempty"`
 	PkOrdinals []int
 	Replicated bool
 	Sequence   string
@@ -80,6 +82,7 @@ var _ sql.DeletableTable = (*Table)(nil)
 var _ sql.TruncateableTable = (*Table)(nil)
 var _ sql.ReplaceableTable = (*Table)(nil)
 var _ sql.CommentedTable = (*Table)(nil)
+var _ sql.CollationAlterableTable = (*Table)(nil)
 var _ sql.CommentAlterableTable = (*Table)(nil)
 var _ sql.AutoIncrementTable = (*Table)(nil)
 var _ sql.CheckTable = (*Table)(nil)
@@ -149,7 +152,27 @@ func (t *Table) HasPrimaryKey() bool {
 
 // Collation implements sql.Table.
 func (t *Table) Collation() sql.CollationID {
-	return sql.Collation_Default
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.comment == nil || t.comment.Meta.Collation == sql.Collation_Unspecified {
+		return sql.Collation_Default
+	}
+	return t.comment.Meta.Collation
+}
+
+// ModifyDefaultCollation changes the default for new columns. Existing columns
+// retain their individual collations in their column metadata.
+func (t *Table) ModifyDefaultCollation(ctx *sql.Context, collation sql.CollationID) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.updateExtraTableInfo(ctx, func(info *ExtraTableInfo) {
+		info.Collation = collation
+	})
+}
+
+// CONVERT TO CHARACTER SET also requires converting existing columns.
+func (t *Table) ModifyStoredCollation(*sql.Context, sql.CollationID) error {
+	return sql.ErrAlterTableCollationNotSupported.New(t.name)
 }
 
 // Name implements sql.Table.
@@ -1151,7 +1174,11 @@ func (t *Table) updateExtraTableInfo(ctx *sql.Context, updater func(*ExtraTableI
 	tableInfo := t.comment.Meta
 	updater(&tableInfo)
 	comment := NewCommentWithMeta(t.comment.Text, tableInfo)
-	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+FullTableName(t.db.catalog, t.db.name, t.name)+` IS '`+comment.Encode()+`'`)
+	name := FullTableName(t.db.catalog, t.db.name, t.name)
+	if t.temporary {
+		name = FullTableName("temp", "main", t.name)
+	}
+	_, err := adapter.Exec(ctx, `COMMENT ON TABLE `+name+` IS '`+comment.Encode()+`'`)
 	if err != nil {
 		return ErrDuckDB.New(err)
 	}
