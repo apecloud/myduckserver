@@ -311,7 +311,7 @@ func getPgCatalogRegex() *regexp.Regexp {
 const pgOperand = `(?:\x00[0-9]+\x00|\$[0-9]+|(?:"[\w$]+"|[\w$]+)(?:\.(?:"[\w$]+"|[\w$]+))*)`
 
 var (
-	pgRegexOperator = regexp.MustCompile(`(?i)(` + pgOperand + `)\s+OPERATOR\(pg_catalog\.(!?~\*?)\)\s*(` + pgOperand + `)`)
+	pgRegexOperator = regexp.MustCompile(`(?i)(` + pgOperand + `)\s+OPERATOR\(pg_catalog\.(!?~\*?)\)\s*(` + pgOperand + `)(?:\s+COLLATE\s+pg_catalog\.default\b)?`)
 	pgComparison    = regexp.MustCompile(`(?i)\bOPERATOR\(pg_catalog\.(<>|<=|>=|[=<>]|!?~~\*?)\)`)
 	pgCast          = regexp.MustCompile(`(?i)\bAS\s+(regclass|regtype)\s*\)`)
 	pgCastStart     = regexp.MustCompile(`(?i)\bCAST\s*$`)

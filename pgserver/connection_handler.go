@@ -2135,6 +2135,9 @@ func statementReturnsRows(statement ConvertedStatement) bool {
 
 // handledPSQLCommands handles the special PSQL commands, such as \l and \dt.
 func (h *ConnectionHandler) handledPSQLCommands(statement string) (bool, error) {
+	if query, ok := psqlDescribeQuery(statement); ok {
+		return true, h.runPSQLDescribe(statement, query)
+	}
 	originalStatement := statement
 	statement = strings.ToLower(statement)
 	// Command: \l
@@ -2157,8 +2160,16 @@ func (h *ConnectionHandler) handledPSQLCommands(statement string) (bool, error) 
 	}
 	// Command: \dt
 	if statement == "select n.nspname as \"schema\",\n  c.relname as \"name\",\n  case c.relkind when 'r' then 'table' when 'v' then 'view' when 'm' then 'materialized view' when 'i' then 'index' when 's' then 'sequence' when 't' then 'toast table' when 'f' then 'foreign table' when 'p' then 'partitioned table' when 'i' then 'partitioned index' end as \"type\",\n  pg_catalog.pg_get_userbyid(c.relowner) as \"owner\"\nfrom pg_catalog.pg_class c\n     left join pg_catalog.pg_namespace n on n.oid = c.relnamespace\n     left join pg_catalog.pg_am am on am.oid = c.relam\nwhere c.relkind in ('r','p','')\n      and n.nspname <> 'pg_catalog'\n      and n.nspname !~ '^pg_toast'\n      and n.nspname <> 'information_schema'\n  and pg_catalog.pg_table_is_visible(c.oid)\norder by 1,2;" {
+		visible, _, err := h.psqlVisibility("c.oid")
+		if err != nil {
+			return true, err
+		}
 		return true, h.run(ConvertedStatement{
-			String:         `SELECT table_schema AS "Schema", TABLE_NAME AS "Name", 'table' AS "Type", 'postgres' AS "Owner" FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA <> 'pg_catalog' AND TABLE_SCHEMA <> 'information_schema' AND TABLE_TYPE = 'BASE TABLE' ORDER BY 2;`,
+			String: `SELECT n.nspname AS "Schema", c.relname AS "Name", 'table' AS "Type", 'postgres' AS "Owner"
+FROM __sys__.pg_class c JOIN __sys__.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema')
+  AND NOT starts_with(n.nspname, 'pg_toast') AND ` + visible + `
+ORDER BY 1,2`,
 			OriginalString: originalStatement,
 			Tag:            "SELECT",
 		})
@@ -2179,16 +2190,22 @@ func (h *ConnectionHandler) handledPSQLCommands(statement string) (bool, error) 
 			Tag:            "SELECT",
 		})
 	}
-	// Command: \d table_name
-	if strings.HasPrefix(statement, "select c.oid,\n  n.nspname,\n  c.relname\nfrom pg_catalog.pg_class c\n     left join pg_catalog.pg_namespace n on n.oid = c.relnamespace\nwhere c.relname operator(pg_catalog.~) '^(") && strings.HasSuffix(statement, ")$' collate pg_catalog.default\n  and pg_catalog.pg_table_is_visible(c.oid)\norder by 2, 3;") {
-		// There are >at least< 15 separate statements sent for this command, which is far too much to validate and
-		// implement, so we'll just return an error for now
-		return true, fmt.Errorf("PSQL command not yet supported")
+	// Unqualified \d uses the same visibility rule as \dt. Only replace the
+	// final predicate, leaving psql's (possibly quoted) name pattern intact.
+	const lookupEnd = "\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;"
+	if strings.HasPrefix(originalStatement, "SELECT c.oid,\n  n.nspname,\n  c.relname\nFROM pg_catalog.pg_class c\n") && strings.HasSuffix(originalStatement, lookupEnd) {
+		visible, _, err := h.psqlVisibility("c.oid")
+		if err != nil {
+			return true, err
+		}
+		query := strings.TrimSuffix(originalStatement, lookupEnd) + "\n  AND " + visible + "\nORDER BY 2, 3;"
+		return true, h.run(ConvertedStatement{String: ConvertToSys(query), OriginalString: originalStatement, Tag: "SELECT"})
 	}
 	// Command: \dn
 	if statement == "select n.nspname as \"name\",\n  pg_catalog.pg_get_userbyid(n.nspowner) as \"owner\"\nfrom pg_catalog.pg_namespace n\nwhere n.nspname !~ '^pg_' and n.nspname <> 'information_schema'\norder by 1;" {
 		return true, h.run(ConvertedStatement{
-			String:         `SELECT 'public' AS "Name", 'pg_database_owner' AS "Owner";`,
+			String: `SELECT nspname AS "Name", CASE nspowner WHEN 6171 THEN 'pg_database_owner' ELSE 'postgres' END AS "Owner"
+FROM __sys__.pg_namespace WHERE NOT starts_with(nspname, 'pg_') AND nspname <> 'information_schema' ORDER BY 1`,
 			OriginalString: originalStatement,
 			Tag:            "SELECT",
 		})

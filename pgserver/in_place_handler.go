@@ -354,7 +354,7 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 					// This is a configuration of DuckDB, it should be bypassed to DuckDB
 					return false, nil
 				}
-				if len(stmt.Values) > 1 {
+				if len(stmt.Values) > 1 && key != "search_path" {
 					return false, fmt.Errorf("error: invalid set statement: %v", query.String)
 				}
 				return true, nil
@@ -373,6 +373,22 @@ var inPlaceHandlers = map[string]InPlaceHandler{
 				key = strings.ToLower(stmt.Name)
 				value = stmt.Values[0]
 				_, isDefault = value.(tree.DefaultVal)
+				if key == "search_path" && !isDefault {
+					// Preserve every schema and quoted identifier in the PG setting.
+					var names []string
+					for _, expr := range stmt.Values {
+						switch name := expr.(type) {
+						case *tree.UnresolvedName:
+							names = append(names, name.String())
+						case *tree.StrVal:
+							schema := tree.Name(name.RawString())
+							names = append(names, schema.String())
+						default:
+							return false, fmt.Errorf("invalid schema in search_path: %v", expr)
+						}
+					}
+					return h.setPgSessionVar(key, strings.Join(names, ", "), false, "SET")
+				}
 			case *tree.SetSessionCharacteristics:
 				// This is a statement of `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL xxx`.
 				key = "default_transaction_isolation"
