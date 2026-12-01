@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os/exec"
@@ -28,8 +29,9 @@ import (
 )
 
 const (
-	cmdExit = "CMD:EXIT"
-	cmdRun  = "CMD:RUN"
+	cmdExit       = "CMD:EXIT"
+	cmdRun        = "CMD:RUN"
+	cmdWithSchema = "CMD:SCHEMA"
 
 	resultOK  = "OK:"
 	resultErr = "ERROR:"
@@ -60,11 +62,13 @@ func newTranslateService() (*translateService, error) {
 
 	pythonScript := fmt.Sprintf(`
 import sys
+import json
 import sqlglot
 from sqlglot import exp
 
 CMD_EXIT = %q
 CMD_RUN = %q
+CMD_WITH_SCHEMA = %q
 RESULT_OK = %q
 RESULT_ERR = %q
 
@@ -468,6 +472,16 @@ def _rewrite_mysql_update(node):
     return exp.Update(**kwargs)
 
 def rewrite_mysql_for_duckdb(node):
+    if isinstance(node, (exp.Greatest, exp.Least)) and node.meta.get("numeric_extremum"):
+        args = [exp.cast(a.transform(rewrite_mysql_for_duckdb), "VARIANT", dialect="duckdb")
+                for a in [node.this, *node.expressions]]
+        # Bind the inputs once. An original NULL propagates; a nonnumeric
+        # string becomes NULL only inside list_max/list_min, which ignore it.
+        extremum = "list_max" if isinstance(node, exp.Greatest) else "list_min"
+        result = sqlglot.parse_one(
+            f"list_transform([?], vals -> IF(list_count(vals) = len(vals), "
+            f"{extremum}(list_transform(vals, v -> TRY_CAST(v AS DOUBLE))), NULL))[1]", read="duckdb")
+        return exp.replace_placeholders(result, exp.Anonymous(this="list_value", expressions=args))
     # MySQL exposes ranking results as unsigned 64-bit integers. DuckDB uses
     # signed BIGINTs unless the window result is explicitly cast.
     if isinstance(node, exp.Window) and isinstance(node.this, (exp.Rank, exp.DenseRank)):
@@ -1428,7 +1442,30 @@ def rewrite_mysql_select(node):
     else:
         node.set("having", exp.Having(this=predicate))
 
-def transpile_mysql_to_duckdb(sql: str) -> str:
+def mark_numeric_extrema(tree, schema, db):
+    from sqlglot.errors import OptimizeError, SchemaError
+    from sqlglot.optimizer.annotate_types import annotate_types
+    from sqlglot.optimizer.qualify import qualify
+
+    # Resolve column types on a copy: qualification must not change aliases,
+    # GROUP BY resolution or any other expression in the translated query.
+    try:
+        typed = qualify(tree.copy(), schema=schema, db=db, dialect="duckdb", validate_qualify_columns=False)
+        annotate_types(typed, schema=schema, dialect="duckdb")
+    except (OptimizeError, SchemaError):
+        # Leave expressions with unresolved sources to the normal translator.
+        return
+    mixed = set()
+    for fn in typed.find_all(exp.Greatest, exp.Least):
+        arg_types = {a.type.this for a in [fn.this, *fn.expressions]}
+        if (arg_types & exp.DataType.INTEGER_TYPES and arg_types & exp.DataType.TEXT_TYPES
+                and arg_types <= exp.DataType.INTEGER_TYPES | exp.DataType.TEXT_TYPES | {exp.DType.NULL}):
+            mixed.add(fn.meta.get("start"))
+    for fn in tree.find_all(exp.Greatest, exp.Least):
+        if "start" in fn.meta and fn.meta["start"] in mixed:
+            fn.meta["numeric_extremum"] = True
+
+def transpile_mysql_to_duckdb(sql: str, schema=None, db=None) -> str:
     import re
     # MySQL allows t.AND / t.OR / t.SELECT as identifiers. Quote so sqlglot parses them.
     bq = chr(96)
@@ -1471,6 +1508,8 @@ def transpile_mysql_to_duckdb(sql: str) -> str:
                 return node
             return exp.Null()
         return rewrite_mysql_for_duckdb(node)
+    if schema and trees[0].find(exp.Greatest, exp.Least):
+        mark_numeric_extrema(trees[0], schema, db)
     tree = trees[0].transform(normalize_mysql_aggregates)
     # Process inner query scopes before an outer projection copies them.
     for select in reversed(list(tree.find_all(exp.Select))):
@@ -1488,14 +1527,17 @@ while True:
     inp = read_string()
     if inp == CMD_EXIT:
         break
-    if inp.startswith(CMD_RUN):
-        sql = inp[len(CMD_RUN):]
+    if inp.startswith((CMD_RUN, CMD_WITH_SCHEMA)):
         try:
-            result = transpile_mysql_to_duckdb(sql)
+            if inp.startswith(CMD_WITH_SCHEMA):
+                request = json.loads(inp[len(CMD_WITH_SCHEMA):])
+                result = transpile_mysql_to_duckdb(request["sql"], request["schema"], request["db"])
+            else:
+                result = transpile_mysql_to_duckdb(inp[len(CMD_RUN):])
             write_string(RESULT_OK + result)
         except Exception as e:
             write_string(RESULT_ERR + str(e))
-`, cmdExit, cmdRun, resultOK, resultErr)
+`, cmdExit, cmdRun, cmdWithSchema, resultOK, resultErr)
 
 	pyCmd := exec.Command(pythonPath, "-u", "-c", pythonScript)
 
@@ -1527,7 +1569,7 @@ while True:
 
 	// Test the translation service with a simple query
 	testSQL := "SELECT 1"
-	translatedSQL, err := svc.translate(testSQL)
+	translatedSQL, err := svc.translate(cmdRun + testSQL)
 	if err != nil {
 		svc.cleanup()
 		return nil, fmt.Errorf("failed to test translation service: %v", err)
@@ -1540,11 +1582,11 @@ while True:
 	return svc, nil
 }
 
-func (svc *translateService) translate(sql string) (string, error) {
+func (svc *translateService) translate(command string) (string, error) {
 	svc.mu.Lock()
 	defer svc.mu.Unlock()
 
-	translatedSQL, err := translateInternalImpl(svc.pyStdin, svc.pyStdout, sql)
+	translatedSQL, err := translateInternalImpl(svc.pyStdin, svc.pyStdout, command)
 	if err != nil {
 		if errors.Is(err, errPythonProcessUnhealthy) {
 			panic(fmt.Errorf("%v\ncmd:\n%s\nstderr:\n%s", err, svc.pyCmd.String(), svc.pyStderr.String()))
@@ -1554,8 +1596,8 @@ func (svc *translateService) translate(sql string) (string, error) {
 	return translatedSQL, nil
 }
 
-func translateInternalImpl(pyStdin io.Writer, pyStdout io.Reader, sql string) (string, error) {
-	err := sendString(pyStdin, cmdRun+sql)
+func translateInternalImpl(pyStdin io.Writer, pyStdout io.Reader, command string) (string, error) {
+	err := sendString(pyStdin, command)
 	if err != nil {
 		return "", errPythonProcessUnhealthy.New(err)
 	}
@@ -1613,6 +1655,23 @@ func (svc *translateService) cleanup() {
 }
 
 func TranslateWithSQLGlot(sql string) (string, error) {
+	return runTranslation(cmdRun + sql)
+}
+
+// TranslateWithSQLGlotSchema supplies column types for table-backed extrema.
+func TranslateWithSQLGlotSchema(sql, db string, schema map[string]map[string]map[string]string) (string, error) {
+	request, err := json.Marshal(struct {
+		SQL    string                                  `json:"sql"`
+		DB     string                                  `json:"db"`
+		Schema map[string]map[string]map[string]string `json:"schema"`
+	}{sql, db, schema})
+	if err != nil {
+		return "", err
+	}
+	return runTranslation(cmdWithSchema + string(request))
+}
+
+func runTranslation(command string) (string, error) {
 	translationSvcOnce.Do(func() {
 		svc, err := newTranslateService()
 		if err != nil {
@@ -1621,7 +1680,7 @@ func TranslateWithSQLGlot(sql string) (string, error) {
 		translationSvc = svc
 	})
 
-	return translationSvc.translate(sql)
+	return translationSvc.translate(command)
 }
 
 func getPythonPath() (string, error) {

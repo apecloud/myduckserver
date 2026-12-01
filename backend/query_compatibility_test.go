@@ -23,11 +23,36 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO u VALUES (1, '01', NULL), (2, '01', 7)")
 	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE v (b BLOB)")
 	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO v VALUES (UNHEX('0931'))")
+	enginetest.RunQueryWithContext(t, e, h, nil, "CREATE TABLE extrema (i BIGINT, s VARCHAR(16))")
+	enginetest.RunQueryWithContext(t, e, h, nil, "INSERT INTO extrema VALUES (-3, '12.5'), (7, 'word'), (8, NULL), (NULL, '5')")
 
 	tests := []struct {
 		name, query string
 		want        []sql.Row
 	}{
+		{
+			"GREATEST and LEAST mixed columns",
+			"SELECT GREATEST(i, s), LEAST(s, i), GREATEST(s, '2'), LEAST(i, 0) " +
+				"FROM extrema WHERE i IN (-3, 7) ORDER BY i",
+			[]sql.Row{{12.5, -3.0, "2", -3}, {7.0, 7.0, "word", 0}},
+		},
+		{
+			"GREATEST and LEAST homogeneous columns",
+			"SELECT GREATEST(s, '2'), LEAST(s, '2'), GREATEST(i, 9007199254740993), LEAST(i, 0) " +
+				"FROM extrema WHERE i = -3",
+			[]sql.Row{{"2", "12.5", int64(9007199254740993), -3}},
+		},
+		{
+			"GREATEST and LEAST propagate NULL",
+			"SELECT GREATEST(i, s), LEAST(i, s), GREATEST(s, '2'), LEAST(i, 0) " +
+				"FROM extrema WHERE i IS NULL OR s IS NULL ORDER BY i IS NULL",
+			[]sql.Row{{nil, nil, nil, 0}, {nil, nil, "5", nil}},
+		},
+		{
+			"GREATEST and LEAST derived columns",
+			"SELECT GREATEST(d.S, d.I, 10), LEAST(d.I, d.S, 10) FROM (SELECT * FROM extrema) AS d WHERE d.i = -3",
+			[]sql.Row{{12.5, -3.0}},
+		},
 		{
 			"grouped order by projection alias",
 			"SELECT s AS label, i AS s FROM t GROUP BY i ORDER BY s LIMIT 1",
