@@ -60,6 +60,13 @@ func TestMySQLQueryCompatibility(t *testing.T) {
 			[]sql.Row{{"7", "word", "word", "7"}, {"word", "word", "word", "word"}},
 		},
 		{
+			"GREATEST and LEAST union scalar subquery projection",
+			"SELECT d.x, d.s, GREATEST(d.x, d.s), LEAST(d.x, d.s) FROM " +
+				"(SELECT (SELECT e.i), e.s FROM extrema AS e WHERE e.i=7 " +
+				"UNION ALL SELECT s AS x, s FROM extrema WHERE i=7) AS d(x,s) ORDER BY d.x",
+			[]sql.Row{{"7", "word", "word", "7"}, {"word", "word", "word", "word"}},
+		},
+		{
 			"GREATEST and LEAST scalar subquery arguments",
 			"SELECT GREATEST((SELECT e.i), '2'), LEAST('2', (SELECT e.i)) FROM extrema AS e WHERE i=7",
 			[]sql.Row{{7.0, 2.0}},

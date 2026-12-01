@@ -1453,15 +1453,11 @@ def mark_numeric_extrema(tree, schema, db):
     try:
         typed = qualify(tree.copy(), schema=schema, db=db, dialect="duckdb", validate_qualify_columns=False)
         annotate_types(typed, schema=schema, dialect="duckdb")
-        # SQLGlot can infer a UNION column's type from its first branch.
-        # Leave conflicting output types unknown on the analysis copy.
-        conflicts = [left for op in typed.find_all(exp.SetOperation)
-                     for left, right in zip(op.this.selects, op.expression.selects)
-                     if isinstance(left, exp.Alias) and left.type != right.type]
-        if conflicts:
-            for col in conflicts:
-                col.set("this", exp.cast(col.this, exp.DType.UNKNOWN))
-            annotate_types(typed, schema=schema, dialect="duckdb")
+        # SQLGlot may take a set operation's output types from its first branch.
+        # When branches disagree, keep the original translation for the whole query.
+        for op in typed.find_all(exp.SetOperation):
+            if any(left.type != right.type for left, right in zip(op.this.selects, op.expression.selects)):
+                return
     except (OptimizeError, SchemaError):
         # Leave expressions with unresolved sources to the normal translator.
         return
