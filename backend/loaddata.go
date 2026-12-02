@@ -66,8 +66,6 @@ func (db *DuckBuilder) buildLoadData(ctx *sql.Context, root sql.Node, insert *pl
 	return db.buildServerSideLoadData(ctx, insert, dst, load)
 }
 
-// Since the data is sent to the server in the form of a byte stream,
-// we use a Unix pipe to stream the data to DuckDB.
 func (db *DuckBuilder) buildClientSideLoadData(ctx *sql.Context, insert *plan.InsertInto, dst sql.InsertableTable, load *plan.LoadData) (sql.RowIter, error) {
 	_, localInfile, ok := sql.SystemVariables.GetGlobal("local_infile")
 	if !ok {
@@ -87,23 +85,23 @@ func (db *DuckBuilder) buildClientSideLoadData(ctx *sql.Context, insert *plan.In
 	}
 	defer reader.Close()
 
-	pipePath, err := db.CreatePipe(ctx, "load-data")
+	// DuckDB sees ordinary EOF when a FIFO writer closes, even if the upload
+	// failed. Finish receiving the CSV before letting DuckDB start its INSERT.
+	dir := filepath.Join(db.provider.DataDir(), "pipes", "load-data")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	file, err := os.CreateTemp(dir, "upload-*.csv")
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(pipePath)
+	defer os.Remove(file.Name())
 
-	// Write the data to the FIFO pipe.
-	go func() {
-		pipe, err := os.OpenFile(pipePath, os.O_WRONLY, os.ModeNamedPipe)
-		if err != nil {
-			return
-		}
-		defer pipe.Close()
-		io.Copy(pipe, reader)
-	}()
-
-	return db.executeLoadData(ctx, insert, dst, load, pipePath, nil)
+	_, copyErr := io.Copy(file, reader)
+	if err := errors.Join(copyErr, file.Close()); err != nil {
+		return nil, err
+	}
+	return db.executeLoadData(ctx, insert, dst, load, file.Name(), nil)
 }
 
 // Check the server-side path before opening it or passing it to DuckDB.

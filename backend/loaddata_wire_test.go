@@ -56,6 +56,8 @@ func TestLoadDataWire(t *testing.T) {
 	}{
 		{"physical", tsv(`\\`, "\\\t", "\\\n", "a\\\ta", "b\\\nb", `c\\c`), "", []string{"5C", "09", "0A", "610961", "620A62", "635C63"}},
 		{"controls", tsv(controls...), "", []string{"NULL", "5C4E", "61626309646566", "6162630A646566", "00", "1A"}},
+		{"empty", "", "", nil},
+		{"empty-csv", "", "FIELDS TERMINATED BY ',' ESCAPED BY ''", nil},
 		{"no-escape", tsv(append(controls, "NULL", "")...), "FIELDS ESCAPED BY ''", []string{"5C4E", "5C5C4E", "6162635C74646566", "6162635C6E646566", "5C30", "5C5A", "NULL", ""}},
 		{"custom", "0|\"a|b\"|0\r\n1|\"NULL\"|1\r\n2|NULL|2\r\n3|\"a\\tb\"|3\r\n", `FIELDS TERMINATED BY '|' ENCLOSED BY '"' LINES TERMINATED BY '\r\n'`, []string{"617C62", "4E554C4C", "NULL", "610962"}},
 		{"gms", `0::"a::b"::0||1::b::1||`, `FIELDS TERMINATED BY '::' ENCLOSED BY '"' LINES TERMINATED BY '||'`, []string{"613A3A62", "62"}},
