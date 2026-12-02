@@ -204,16 +204,24 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 
 	b.WriteString(", auto_detect = false")
 	b.WriteString(", header = false")
-	b.WriteString(", null_padding = true")
 
+	schema := dst.Schema(ctx)
+	columns := len(load.ColNames)
+	if columns == 0 {
+		columns = len(schema)
+	}
 	if input != nil {
-		b.WriteString(`, new_line = '\n', sep = ',', quote = '"', escape = '"', nullstr = 'NULL', allow_quoted_nulls = false, parallel = false`)
+		b.WriteString(`, null_padding = false, new_line = '\n', sep = ',', quote = '"', escape = '"', nullstr = 'NULL', allow_quoted_nulls = false, parallel = true`)
+		// The decoder enforces the original line limit before adding trailing NULLs.
+		b.WriteString(", max_line_size = ")
+		b.WriteString(strconv.Itoa(loadDataMaxLineSize + max(0, columns-1)*len(",NULL")))
 	} else {
+		b.WriteString(", null_padding = true")
 		writeLoadDataCSVOptions(&b, load)
 	}
 
 	b.WriteString(", columns = ")
-	if err := columnTypeHints(&b, dst, dst.Schema(ctx), load.ColNames); err != nil {
+	if err := columnTypeHints(&b, dst, schema, load.ColNames); err != nil {
 		return nil, err
 	}
 
@@ -227,7 +235,7 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 	if input == nil {
 		result, err = execer.ExecContext(ctx, duckSQL)
 	} else {
-		result, err = streamDecodedLoadData(ctx, input, closeInput, load, filePath, loadDataMaxLineSize, func(runCtx context.Context) (stdsql.Result, error) {
+		result, err = streamDecodedLoadData(ctx, input, closeInput, load, filePath, loadDataMaxLineSize, columns, func(runCtx context.Context) (stdsql.Result, error) {
 			return execer.ExecContext(runCtx, duckSQL)
 		})
 	}
@@ -259,7 +267,7 @@ func (db *DuckBuilder) executeLoadData(ctx *sql.Context, insert *plan.InsertInto
 
 // streamDecodedLoadData joins the producer even when DuckDB rejects the
 // statement before opening its FIFO or stops consuming it after a cast error.
-func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func(), load *plan.LoadData, path string, maxFieldSize int, exec func(context.Context) (stdsql.Result, error)) (stdsql.Result, error) {
+func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func(), load *plan.LoadData, path string, maxFieldSize, columns int, exec func(context.Context) (stdsql.Result, error)) (stdsql.Result, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, closeInput)
@@ -271,7 +279,7 @@ func streamDecodedLoadData(ctx context.Context, input io.Reader, closeInput func
 		pipe, err := os.OpenFile(path, os.O_WRONLY, 0)
 		close(opened)
 		if err == nil {
-			err = decodeLoadData(input, pipe, load, maxFieldSize)
+			err = decodeLoadData(input, pipe, load, maxFieldSize, columns)
 			if err != nil {
 				cancel()
 				// DuckDB may reach EOF before cancellation takes effect. Even if the

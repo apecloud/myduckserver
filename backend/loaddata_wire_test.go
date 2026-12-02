@@ -1,9 +1,11 @@
 package backend_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"database/sql"
 	"fmt"
 	"io"
 	"os"
@@ -121,4 +123,94 @@ func TestLoadDataWire(t *testing.T) {
 		require.False(t, rows.Next())
 		require.NoError(t, rows.Err())
 	})
+
+	t.Run("line width before padding", func(t *testing.T) {
+		exec("CREATE TABLE widths (i INT, s TEXT, j INT)")
+		path := filepath.Join(dir, "width.tsv")
+		stmt := fmt.Sprintf("LOAD DATA INFILE '%s' INTO TABLE widths", strings.ReplaceAll(path, "'", "''"))
+		// The unpadded CSV is "1","<payload>""". Its framing and doubled
+		// quote use eight bytes. The missing j adds five more bytes after validation.
+		const limit = 2_000_000
+		payload := strings.Repeat("a", limit-8)
+		require.NoError(t, os.WriteFile(path, []byte("1\t"+payload+"\"\n"), 0600))
+		exec(stmt)
+		var size int
+		var last string
+		var padded bool
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT LENGTH(s), RIGHT(s, 1), j IS NULL FROM widths").Scan(&size, &last, &padded))
+		require.Equal(t, len(payload)+1, size)
+		require.Equal(t, "\"", last)
+		require.True(t, padded)
+		require.NoError(t, os.WriteFile(path, []byte("1\t"+payload+"a\"\n"), 0600))
+		_, err := conn.ExecContext(ctx, stmt)
+		require.ErrorContains(t, err, "row exceeds max_line_size")
+		var n int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM widths").Scan(&n))
+		require.Equal(t, 1, n)
+	})
+
+	t.Run("parallel quoted newlines", func(t *testing.T) {
+		const count = 1_000_000
+		const plain = "ordinary-text-without-escapes"
+		// Span multiple CSV scan buffers, with a short row after each embedded LF.
+		path := filepath.Join(dir, "mixed.tsv")
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { f.Close() })
+		buf := bufio.NewWriter(f)
+		for i := 0; i < count; i++ {
+			switch i % 8009 {
+			case 199:
+				_, err = fmt.Fprintf(buf, "%d\tleft\\\nright\t%d\n", i, i)
+			case 200:
+				_, err = fmt.Fprintf(buf, "%d\t%s\n", i, plain)
+			default:
+				_, err = fmt.Fprintf(buf, "%d\t%s\t%d\n", i, plain, i)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		require.NoError(t, buf.Flush())
+		require.NoError(t, f.Close())
+		mysql.RegisterLocalFile(path)
+		defer mysql.DeregisterLocalFile(path)
+		for _, source := range []string{"server", "local"} {
+			t.Run(source, func(t *testing.T) {
+				exec("DELETE FROM imported")
+				keyword := ""
+				if source == "local" {
+					keyword = "LOCAL "
+				}
+				exec(fmt.Sprintf("LOAD DATA %sINFILE '%s' INTO TABLE imported", keyword, strings.ReplaceAll(path, "'", "''")))
+				rows, err := conn.QueryContext(ctx, "SELECT i, s, j FROM imported ORDER BY i")
+				require.NoError(t, err)
+				defer rows.Close()
+				var k int
+				for rows.Next() {
+					var i int
+					var s string
+					var j sql.NullInt64
+					if err := rows.Scan(&i, &s, &j); err != nil {
+						t.Fatal(err)
+					}
+					wantS := plain
+					if k%8009 == 199 {
+						wantS = "left\nright"
+					}
+					wantJ := sql.NullInt64{Int64: int64(k), Valid: true}
+					if k%8009 == 200 {
+						wantJ = sql.NullInt64{}
+					}
+					if i != k || s != wantS || j != wantJ {
+						t.Fatalf("row %d: got (%d,%q,%v), want (%d,%q,%v)", k, i, s, j, k, wantS, wantJ)
+					}
+					k++
+				}
+				require.NoError(t, rows.Err())
+				require.Equal(t, count, k)
+			})
+		}
+	})
+
 }
