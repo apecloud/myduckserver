@@ -38,7 +38,7 @@ require (
 
 replace (
 	github.com/dolthub/go-mysql-server => github.com/apecloud/go-mysql-server v0.0.0-20260824193556-7477d05ca7a3
-	github.com/dolthub/vitess v0.0.0-20260819175407-19559ab533b7 => github.com/apecloud/dolt-vitess v0.0.0-20261201154313-6b262835e17f
+	github.com/dolthub/vitess v0.0.0-20260819175407-19559ab533b7 => github.com/apecloud/dolt-vitess v0.0.0-20261202064126-c7635841628d
 )
 
 require (
