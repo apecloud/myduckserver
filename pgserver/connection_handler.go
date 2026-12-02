@@ -2497,7 +2497,8 @@ func (h *ConnectionHandler) convertQuery(query string, modifiers ...QueryModifie
 	}
 
 	if len(stmts) == 0 {
-		return []ConvertedStatement{{String: query, OriginalString: originalQuery}}, nil
+		// Comments and whitespace have no executable SQL. Keep the input for auditing.
+		return []ConvertedStatement{{OriginalString: originalQuery}}, nil
 	}
 
 	convertedStmts := make([]ConvertedStatement, len(stmts))
