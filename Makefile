@@ -44,6 +44,7 @@ run: build
 
 # Build and push for multiple architectures using Docker Buildx
 .PHONY: push-image
+push-image:
 	docker buildx build --platform linux/amd64,linux/arm64 -t $(REGISTRY)/$(IMAGE_NAME):$(IMAGE_TAG) --push .
 
 # Build image locally using Docker Buildx (for testing)
