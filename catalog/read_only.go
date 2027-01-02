@@ -22,27 +22,11 @@ func ValidateReadOnlySQL(query string, dialect SQLDialect) error {
 }
 
 func readOnlyStatement(t []sqlToken) bool {
-	for i, tok := range t {
-		if tok.string {
-			continue
-		}
-		// Match the final identifier, including qualified and chained calls.
-		switch tokenLower(tok) {
-		case "load_file", "nextval", "query", "query_table", "json_execute_serialized_sql",
-			"ducklake_add_data_files", "ducklake_set_commit_message",
-			"ducklake_expire_snapshots", "ducklake_delete_orphaned_files", "ducklake_cleanup_old_files",
-			"ducklake_flush_inlined_data", "ducklake_merge_adjacent_files", "ducklake_rewrite_data_files", "ducklake_set_option":
-			if isFunctionCall(t, i) {
-				return false
-			}
-		}
-	}
-
 	switch {
 	case keywordToken(t[0], "show", "use", "begin", "commit", "end", "rollback", "savepoint", "release", "deallocate", "discard"):
-		return true
+		return readOnlyBody(t, false)
 	case keywordToken(t[0], "start"):
-		return len(t) > 1 && keywordToken(t[1], "transaction")
+		return len(t) > 1 && keywordToken(t[1], "transaction") && readOnlyBody(t, false)
 	case keywordToken(t[0], "set", "reset"):
 		for i, tok := range t {
 			// MySQL also accepts a quoted scope after @@.
@@ -54,7 +38,7 @@ func readOnlyStatement(t []sqlToken) bool {
 			}
 		}
 		return !(len(t) > 1 && keywordToken(t[1], "password") ||
-			len(t) > 2 && keywordToken(t[1], "default") && keywordToken(t[2], "role"))
+			len(t) > 2 && keywordToken(t[1], "default") && keywordToken(t[2], "role")) && readOnlyBody(t, false)
 	case keywordToken(t[0], "desc", "describe", "explain"):
 		return readOnlyPlan(t)
 	}
@@ -162,20 +146,92 @@ func readOnlyQuery(t []sqlToken) bool {
 	if !keywordToken(t[0], "select", "values", "table", "from", "(") {
 		return false
 	}
+	return readOnlyBody(t, true)
+}
+
+// CTE headers have already been consumed by readOnlyQuery. Track the current
+// FROM item only at query depth zero, never inside e.g. TRIM(x FROM '...').
+func readOnlyBody(t []sqlToken, query bool) bool {
+	depth, source := 0, -1
 	for i := 0; i < len(t); i++ {
-		if keywordToken(t[i], "into") {
-			return false
+		tok := t[i]
+		if tok.string {
+			continue
 		}
-		if keywordToken(t[i], "(") {
-			end := matchingParen(t[i:])
-			if end < 0 {
+		if keywordToken(tok, "(") {
+			if i+1 == len(t) {
 				return false
 			}
-			if (i == 0 || keywordToken(t[i+1], "with")) && !readOnlyQuery(t[i+1:i+end]) {
+			// TRIM(FROM '...') is a scalar expression, unlike (FROM t SELECT ...).
+			if i == 0 || keywordToken(t[i+1], "select", "with", "values", "table") ||
+				keywordToken(t[i+1], "from") && !keywordToken(t[i-1], "trim") {
+				end := matchingParen(t[i:])
+				if end < 0 || !readOnlyQuery(t[i+1:i+end]) {
+					return false
+				}
+				i += end
+			} else {
+				depth++
+			}
+			continue
+		}
+		if keywordToken(tok, ")") {
+			depth--
+			continue
+		}
+		if query && depth == 0 {
+			switch {
+			case keywordToken(tok, "into"):
+				return false
+			case keywordToken(tok, "from") && (i == 0 || !keywordToken(t[i-1], "distinct")),
+				source >= 0 && keywordToken(tok, "join", ","):
+				source = i + 1
+				for source < len(t) && keywordToken(t[source], "lateral", "only") {
+					source++
+				}
+				// DuckDB replacement scans can open files in engine-reserved paths.
+				if source == len(t) || t[source].string {
+					return false
+				}
+			case keywordToken(tok, "select", "where", "group", "having", "qualify", "window",
+				"order", "limit", "offset", "union", "except", "intersect"):
+				source = -1
+			}
+		}
+		// Match the final identifier, including qualified and chained calls.
+		switch tokenLower(tok) {
+		case "load_file", "nextval", "query", "query_table", "json_execute_serialized_sql",
+			"read_blob", "read_text", "glob", "read_duckdb", "enable_logging", "read_csv", "read_csv_auto", "sniff_csv",
+			"read_json", "read_json_auto", "read_json_objects", "read_json_objects_auto",
+			"read_ndjson", "read_ndjson_auto", "read_ndjson_objects",
+			"read_parquet", "parquet_scan", "parquet_metadata", "parquet_schema", "parquet_file_metadata",
+			"parquet_kv_metadata", "parquet_full_metadata", "parquet_bloom_probe",
+			"ducklake_add_data_files", "ducklake_set_commit_message",
+			"ducklake_expire_snapshots", "ducklake_delete_orphaned_files", "ducklake_cleanup_old_files",
+			"ducklake_flush_inlined_data", "ducklake_merge_adjacent_files", "ducklake_rewrite_data_files", "ducklake_set_option":
+			alias := depth == 0 && source >= 0 && i > source && afterRelation(t[source:i])
+			if !alias && isFunctionCall(t, i) {
 				return false
 			}
-			i += end
 		}
 	}
-	return true
+	return depth == 0
+}
+
+// afterRelation reports whether a nonempty token prefix ends exactly where
+// a table alias with a column list can start, after a relation and optional AS.
+func afterRelation(t []sqlToken) bool {
+	if keywordToken(t[len(t)-1], "as") {
+		t = t[:len(t)-1]
+	}
+	if len(t) == 0 {
+		return false
+	}
+	for len(t) >= 3 && keywordToken(t[1], ".") {
+		t = t[2:]
+	}
+	if !keywordToken(t[0], "(") {
+		t = t[1:] // table or table function name
+	}
+	return len(t) == 0 || keywordToken(t[0], "(") && matchingParen(t) == len(t)-1
 }

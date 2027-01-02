@@ -11,11 +11,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apecloud/myduckserver/testutil"
 	"github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 func startReadOnlyServer(t *testing.T, args ...string) (*testutil.TestEnv, *pgx.Conn) {
@@ -44,13 +49,17 @@ func startReadOnlyServer(t *testing.T, args ...string) (*testutil.TestEnv, *pgx.
 }
 
 func TestReadOnlyProtocols(t *testing.T) {
-	testEnv, pgConn := startReadOnlyServer(t)
+	flightPort := strconv.Itoa(testutil.FindFreePort())
+	testEnv, pgConn := startReadOnlyServer(t, "--flightsql-host=127.0.0.1", "--flightsql-port="+flightPort)
+	client, err := flightsql.NewClient("127.0.0.1:"+flightPort, nil, nil, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer client.Close()
 	assertReadOnlyError := func(err error) {
 		require.Error(t, err)
 		require.Contains(t, strings.ToLower(err.Error()), "read only")
 	}
 
-	_, err := testEnv.MyDuckServer.Exec("SELECT 1")
+	_, err = testEnv.MyDuckServer.Exec("SELECT 1")
 	require.NoError(t, err)
 	_, err = testEnv.MyDuckServer.Exec("INSERT INTO missing_table VALUES (1)")
 	assertReadOnlyError(err)
@@ -71,12 +80,53 @@ func TestReadOnlyProtocols(t *testing.T) {
 	multi, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+strconv.Itoa(testEnv.DuckPort)+")/?multiStatements=true")
 	require.NoError(t, err)
 	defer multi.Close()
+	aliases := []string{
+		"WITH query(i) AS (SELECT 1) SELECT i FROM query",
+		"SELECT * FROM (SELECT 1) AS query(i)", "SELECT * FROM (SELECT 1) query(i)",
+	}
+	for _, q := range aliases {
+		var result int
+		require.NoError(t, testEnv.MyDuckServer.QueryRow(q).Scan(&result), q)
+		require.Equal(t, 1, result)
+	}
+	// Vitess accepts column lists on CTEs and derived tables only. PG and
+	// FlightSQL also support renaming the columns of a base table.
+	for _, q := range append(aliases, "SELECT * FROM metrics.samples AS query(i) WHERE i=1", "SELECT * FROM metrics.samples query(i) WHERE i=1") {
+		t.Run(q, func(t *testing.T) {
+			var result int
+			for _, mode := range []pgx.QueryExecMode{pgx.QueryExecModeSimpleProtocol, pgx.QueryExecModeCacheStatement} {
+				require.NoError(t, pgConn.QueryRow(ctx, q, mode).Scan(&result))
+				require.Equal(t, 1, result)
+			}
+			info, err := client.Execute(ctx, q)
+			require.NoError(t, err)
+			reader, err := client.DoGet(ctx, info.Endpoint[0].Ticket)
+			require.NoError(t, err)
+			defer reader.Release()
+			require.True(t, reader.Next())
+			require.Equal(t, "1", reader.RecordBatch().Column(0).ValueStr(0))
+			require.False(t, reader.Next())
+			require.NoError(t, reader.Err())
+			stmt, err := client.Prepare(ctx, q)
+			require.NoError(t, err)
+			require.NoError(t, stmt.Close(ctx))
+		})
+	}
+	var trimmed string
+	require.NoError(t, pgConn.QueryRow(ctx, "SELECT TRIM(FROM ' x ')").Scan(&trimmed))
+	require.Equal(t, "x", trimmed)
+	dbFile := filepath.Join(filepath.Dir(testEnv.DuckLogFilePath), "myduck.db")
 	for _, q := range []string{
 		"SELECT 1; INSERT INTO t VALUES (1)", "BEGIN; DELETE FROM t", "EXPLAIN ANALYZE DELETE FROM t", "DESC ANALYZE DELETE FROM t",
 		"WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "COPY t FROM STDIN (FORMAT parquet)", "COPY t TO STDOUT",
 		"SELECT 1 INTO t", "ATTACH 'x'", "EXPORT DATABASE 'x'", "PRAGMA version", "SET GLOBAL a=1", "SET PASSWORD FOR root='x'",
 		"PREPARE q AS SELECT 1", "EXECUTE q", "SET DEFAULT ROLE ALL TO root", "SELECT LOAD_FILE('x')", "SET @x=LOAD_FILE('x')", "SELECT ('s').nextval()",
 		"SELECT * FROM query('SELECT 1')", "SELECT * FROM query_table('t')", "SELECT json_execute_serialized_sql('x')",
+		"SELECT * FROM query('SELECT 1') AS q", "SELECT * FROM LATERAL query('SELECT 1')",
+		"SELECT nextval('s') AS x", `SELECT main."nextval"('s')`,
+		"SELECT octet_length(content) FROM read_blob('" + dbFile + "')", "SELECT * FROM read_blob('" + dbFile + ".wal')",
+		"SELECT * FROM glob('.tmp/*')", "SELECT * FROM '.tmp/x.csv'", "SELECT * FROM (FROM '.tmp/x.parquet') q",
+		"SELECT * FROM enable_logging(storage='file', storage_path='.tmp/log')",
 	} {
 		_, err = multi.Query(q)
 		assertReadOnlyError(err)
@@ -90,6 +140,10 @@ func TestReadOnlyProtocols(t *testing.T) {
 		_, err = pgConn.Prepare(ctx, "blocked", q)
 		assertReadOnlyError(err)
 		require.Equal(t, byte('I'), pgConn.PgConn().TxStatus())
+		_, err = client.Execute(ctx, q)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), q)
+		_, err = client.Prepare(ctx, q)
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), q)
 	}
 	_, err = multi.Prepare("DELETE FROM metrics.samples WHERE i=?")
 	assertReadOnlyError(err)

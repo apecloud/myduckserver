@@ -19,6 +19,14 @@ func TestValidateReadOnlySQL(t *testing.T) {
 			"USE db; DEALLOCATE ALL; DISCARD ALL", "SET NAMES utf8mb4", "SET SESSION sql_mode='GLOBAL'",
 			"SET @@session.autocommit=1", "SET TIME ZONE 'UTC'", "SET statement_timeout=0; RESET ALL",
 			"SELECT nextval, query, load_file FROM t", "SELECT 'a'';delete' AS x",
+			"WITH query(i) AS (SELECT 1) SELECT i FROM query",
+			"WITH RECURSIVE nextval(i) AS (VALUES (1)), query(j) AS (TABLE nextval) TABLE query",
+			"SELECT * FROM (WITH read_blob(i) AS (SELECT 1) SELECT * FROM read_blob) AS query(i)",
+			"SELECT * FROM (SELECT 1) query(i)", "SELECT * FROM tbl AS query(i)", "SELECT * FROM db.tbl query(i)",
+			"SELECT * FROM t JOIN u AS query(i) ON true", "SELECT * FROM t, range(1) nextval(i)",
+			"SELECT TRIM('x' FROM 'xxx'), TRIM(FROM ' x '), SUBSTRING('abc' FROM 'a'), EXTRACT(YEAR FROM '2027-01-02'::DATE)",
+			"SELECT i IS DISTINCT FROM 'x' FROM t", "FROM t SELECT i, 'x'", "SELECT * FROM t ORDER BY i, 'x'",
+			"SELECT i FROM __myduck_ducklake.main.t",
 		} {
 			require.NoError(t, ValidateReadOnlySQL(query, dialect), "%d: %s", dialect, query)
 		}
@@ -40,8 +48,31 @@ func TestValidateReadOnlySQL(t *testing.T) {
 			"SELECT json_execute_serialized_sql($1)", "SELECT * FROM ducklake_expire_snapshots('lake')",
 			"SELECT * FROM ducklake_add_data_files('lake','t','x')", "SELECT * FROM ducklake_delete_orphaned_files('lake')",
 			"SELECT * FROM query('SELECT * FROM ducklake_expire_snapshots(''lake'')')",
+			"SELECT * FROM query('SELECT 1') AS q", "SELECT * FROM LATERAL query('SELECT 1')",
+			"SELECT * FROM t, query_table(i)", "SELECT * FROM t JOIN query(i) ON true",
+			"WITH query(i) AS (SELECT nextval('s')) TABLE query", "SELECT * FROM t AS query(i) WHERE nextval(i)>0",
+			"SELECT * FROM '.tmp/x.csv'", "FROM '.tmp/x.parquet' SELECT *", "SELECT * FROM t, '.tmp/x.csv'",
+			"SELECT * FROM t JOIN LATERAL '.tmp/x.csv' ON true", "SELECT * FROM ONLY '.tmp/x.csv'",
+			"SELECT * FROM (SELECT * FROM '.tmp/x.csv') q", "SELECT coalesce((SELECT i FROM '.tmp/x.csv'), 1)",
+			"SELECT (FROM '.tmp/x.csv' SELECT i)", "SELECT trim((SELECT i FROM '.tmp/x.csv'))",
+			"WITH t AS (FROM '.tmp/x.csv') TABLE t", "SELECT 1; EXPLAIN SELECT * FROM '.tmp/x.csv'",
+			`SELECT * FROM main."ReAd_BlOb" /* file */ (?)`, "SELECT * FROM read_text($1)",
+			"SELECT * FROM enable_logging(storage='file', storage_path='.tmp/log')",
 		} {
 			require.True(t, sql.ErrReadOnly.Is(ValidateReadOnlySQL(query, dialect)), "%d: %s", dialect, query)
+		}
+	}
+}
+
+func TestReadOnlyFileFunctions(t *testing.T) {
+	for _, name := range []string{
+		"read_blob", "read_text", "glob", "read_duckdb", "enable_logging", "read_csv", "read_csv_auto", "sniff_csv",
+		"read_json", "read_json_auto", "read_json_objects", "read_json_objects_auto", "read_ndjson", "read_ndjson_auto", "read_ndjson_objects",
+		"read_parquet", "parquet_scan", "parquet_metadata", "parquet_schema", "parquet_file_metadata", "parquet_kv_metadata", "parquet_full_metadata", "parquet_bloom_probe",
+	} {
+		for _, dialect := range []SQLDialect{DialectMySQL, DialectPostgres} {
+			require.Error(t, ValidateReadOnlySQL("SELECT * FROM "+name+"('.tmp/file')", dialect), name)
+			require.NoError(t, ValidateReadOnlySQL("SELECT * FROM t AS "+name+"(i)", dialect), name)
 		}
 	}
 }

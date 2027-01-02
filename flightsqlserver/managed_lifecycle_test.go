@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -316,6 +318,7 @@ func TestManagedFlightSQLCloseCleansHandlesWithoutClosingProvider(t *testing.T) 
 }
 
 func TestReadOnlyFlightSQL(t *testing.T) {
+	t.Chdir(t.TempDir())
 	provider, err := catalog.NewDBProvider("", t.TempDir(), "flight", catalog.WithReadOnly(true))
 	require.NoError(t, err)
 	defer provider.Close()
@@ -326,6 +329,29 @@ func TestReadOnlyFlightSQL(t *testing.T) {
 	denied := func(err error) {
 		t.Helper()
 		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	}
+	// The engine keeps the database, WAL and spill directory accessible to
+	// internal operations. A client-supplied ticket must never read them.
+	db := filepath.Join(provider.DataDir(), provider.DbFile())
+	for generation := 0; generation < 2; generation++ {
+		if generation > 0 {
+			require.NoError(t, provider.Restart(false))
+		}
+		_, err := provider.Storage().Exec("CREATE OR REPLACE TABLE samples AS SELECT 1::BIGINT AS i")
+		require.NoError(t, err)
+		require.FileExists(t, db+".wal")
+		require.NoError(t, os.MkdirAll(".tmp", 0700))
+		require.NoError(t, os.WriteFile(".tmp/x.csv", []byte("i\n1\n"), 0600))
+		for _, q := range []string{
+			"SELECT octet_length(content) FROM read_blob('" + db + "')", "SELECT * FROM read_blob('" + db + ".wal')",
+			"SELECT * FROM read_duckdb('" + db + "')", "SELECT * FROM read_csv('.tmp/x.csv')",
+			"SELECT * FROM glob('.tmp/*')", "SELECT * FROM '.tmp/x.csv'", "FROM '.tmp/x.parquet' SELECT *",
+			"SELECT * FROM enable_logging(storage='file', storage_path='.tmp/log')",
+		} {
+			_, _, err := server.DoGetStatement(ctx, managedQueryTicket(t, q))
+			denied(err)
+		}
+		require.EqualValues(t, 1, managedQueryInt64(t, server, "WITH query(i) AS (TABLE samples) SELECT i FROM query"))
 	}
 	for _, q := range []string{
 		"SELECT 1; INSERT INTO t VALUES (1)", "WITH t AS (DELETE FROM t RETURNING *) SELECT * FROM t",
