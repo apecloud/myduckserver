@@ -47,6 +47,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -241,12 +242,20 @@ type transactionState struct {
 }
 
 type managedFlightRequest struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	once   sync.Once
+	streamCtx context.Context
+	cancel    context.CancelFunc
+	done      chan struct{}
+	once      sync.Once
+}
+
+type ServerOptions struct {
+	ReadOnly      bool
+	QueryTimeout  time.Duration
+	QueryRowLimit uint64
 }
 
 type SQLiteFlightSQLServer struct {
+	options ServerOptions
 	flightsql.BaseServer
 	db                *sql.DB
 	initializeStorage func(context.Context, *sql.Conn) error
@@ -282,11 +291,17 @@ func NewSQLiteFlightSQLServer(db *sql.DB, initializer ...func(context.Context, *
 // connection pool instead of caching the startup *sql.DB. Pool-owned external
 // sessions are invalidated on Close/Reset, while each in-flight operation keeps
 // its storage generation alive until synchronous work or Arrow streaming ends.
-func NewSQLiteFlightSQLServerWithProvider(provider *catalog.DatabaseProvider) (*SQLiteFlightSQLServer, error) {
+func NewSQLiteFlightSQLServerWithProvider(provider *catalog.DatabaseProvider, options ...ServerOptions) (*SQLiteFlightSQLServer, error) {
 	if provider == nil || provider.Pool() == nil {
 		return nil, fmt.Errorf("FlightSQL database provider is unavailable")
 	}
 	ret := &SQLiteFlightSQLServer{provider: provider, requests: make(map[*managedFlightRequest]struct{})}
+	if len(options) > 1 {
+		return nil, fmt.Errorf("at most one FlightSQL options value is supported")
+	}
+	if len(options) == 1 {
+		ret.options = options[0]
+	}
 	ret.initialize()
 	return ret, nil
 }
@@ -297,6 +312,9 @@ func (s *SQLiteFlightSQLServer) initialize() {
 	}
 	s.Alloc = memory.DefaultAllocator
 	for k, v := range SqlInfoResultMap() {
+		if k == uint32(flightsql.SqlInfoFlightSqlServerReadOnly) {
+			v = s.options.ReadOnly
+		}
 		s.RegisterSqlInfo(flightsql.SqlInfo(k), v)
 	}
 }
@@ -333,9 +351,32 @@ func (s *SQLiteFlightSQLServer) flightInfoForCommand(desc *flight.FlightDescript
 	}
 }
 
+var errReadOnly = status.Error(codes.FailedPrecondition, "database server is set to read only mode")
+
+func (s *SQLiteFlightSQLServer) validateQuery(query string) error {
+	if s.options.ReadOnly && catalog.ValidateReadOnlySQL(query, catalog.DialectPostgres) != nil {
+		return errReadOnly
+	}
+	return catalog.RejectSensitiveSQL(query)
+}
+
+func (s *SQLiteFlightSQLServer) DoPutCommandStatementIngest(ctx context.Context, cmd flightsql.StatementIngest, rdr flight.MessageReader) (int64, error) {
+	if s.options.ReadOnly {
+		return 0, errReadOnly
+	}
+	return s.BaseServer.DoPutCommandStatementIngest(ctx, cmd, rdr)
+}
+
+func (s *SQLiteFlightSQLServer) DoPutCommandSubstraitPlan(ctx context.Context, cmd flightsql.StatementSubstraitPlan) (int64, error) {
+	if s.options.ReadOnly {
+		return 0, errReadOnly
+	}
+	return s.BaseServer.DoPutCommandSubstraitPlan(ctx, cmd)
+}
+
 func (s *SQLiteFlightSQLServer) GetFlightInfoStatement(ctx context.Context, cmd flightsql.StatementQuery, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
 	query, txnid := cmd.GetQuery(), cmd.GetTransactionId()
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := s.validateQuery(query); err != nil {
 		return nil, err
 	}
 	tkt, err := encodeTransactionQuery(query, txnid)
@@ -360,7 +401,8 @@ func (s *SQLiteFlightSQLServer) DoGetStatement(ctx context.Context, cmd flightsq
 		return nil, nil, fmt.Errorf("transactions not yet supported with DuckDB")
 	}
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, query)
+		// The ticket is supplied by the client. Revalidate its SQL in managedStatelessQuery.
+		return s.managedStatelessQuery(ctx, query, s.options.QueryRowLimit)
 	}
 
 	// var db dbQueryCtx = s.db
@@ -446,7 +488,7 @@ func (s *SQLiteFlightSQLServer) GetFlightInfoTables(_ context.Context, cmd fligh
 
 func (s *SQLiteFlightSQLServer) DoGetTables(ctx context.Context, cmd flightsql.GetTables) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	query := prepareQueryForGetTables(cmd)
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := s.validateQuery(query); err != nil {
 		return nil, nil, err
 	}
 	if s.provider != nil {
@@ -460,7 +502,7 @@ func (s *SQLiteFlightSQLServer) DoGetTables(ctx context.Context, cmd flightsql.G
 	if cmd.GetIncludeSchema() {
 		return startMaterializedTablesQuery(ctx, s.Alloc, conn, query, terminal)
 	}
-	return startArrowQuery(ctx, conn, query, [][]interface{}{nil}, terminal)
+	return startArrowQuery(ctx, ctx, conn, query, 0, [][]interface{}{nil}, terminal)
 }
 
 func (s *SQLiteFlightSQLServer) GetFlightInfoXdbcTypeInfo(_ context.Context, _ flightsql.GetXdbcTypeInfo, desc *flight.FlightDescriptor) (*flight.FlightInfo, error) {
@@ -488,12 +530,15 @@ func (s *SQLiteFlightSQLServer) GetFlightInfoTableTypes(_ context.Context, desc 
 func (s *SQLiteFlightSQLServer) DoGetTableTypes(ctx context.Context) (*arrow.Schema, <-chan flight.StreamChunk, error) {
 	query := "SELECT DISTINCT type AS table_type FROM sqlite_master"
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, query)
+		return s.managedStatelessQuery(ctx, query, 0)
 	}
 	return doGetQueryWithInitializer(ctx, s.initializeStorage, s.db, query, schema_ref.TableTypes)
 }
 
 func (s *SQLiteFlightSQLServer) DoPutCommandStatementUpdate(ctx context.Context, cmd flightsql.StatementUpdate) (int64, error) {
+	if s.options.ReadOnly {
+		return 0, errReadOnly
+	}
 	if err := catalog.RejectSensitiveSQL(cmd.GetQuery()); err != nil {
 		return 0, err
 	}
@@ -536,7 +581,7 @@ func (s *SQLiteFlightSQLServer) DoPutCommandStatementUpdate(ctx context.Context,
 func (s *SQLiteFlightSQLServer) CreatePreparedStatement(ctx context.Context, req flightsql.ActionCreatePreparedStatementRequest) (result flightsql.ActionCreatePreparedStatementResult, err error) {
 	var stmt *sql.Stmt
 	query := req.GetQuery()
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := s.validateQuery(query); err != nil {
 		return result, err
 	}
 	if s.provider != nil {
@@ -641,7 +686,7 @@ func doGetQueryWithInitializer(ctx context.Context, initializer func(context.Con
 	if err != nil {
 		return nil, nil, err
 	}
-	return startArrowQuery(ctx, conn, query, [][]interface{}{args}, func() { _ = conn.Close() })
+	return startArrowQuery(ctx, ctx, conn, query, 0, [][]interface{}{args}, func() { _ = conn.Close() })
 }
 
 func (s *SQLiteFlightSQLServer) DoGetPreparedStatement(ctx context.Context, cmd flightsql.PreparedStatementQuery) (schema *arrow.Schema, out <-chan flight.StreamChunk, err error) {
@@ -657,7 +702,7 @@ func (s *SQLiteFlightSQLServer) DoGetPreparedStatement(ctx context.Context, cmd 
 	if !ok || stmt == nil || stmt.closed.Load() {
 		return nil, nil, status.Error(codes.InvalidArgument, "prepared statement not found")
 	}
-	if err := catalog.RejectSensitiveSQL(stmt.query); err != nil {
+	if err := s.validateQuery(stmt.query); err != nil {
 		return nil, nil, err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
@@ -680,7 +725,7 @@ func (s *SQLiteFlightSQLServer) DoGetPreparedStatement(ctx context.Context, cmd 
 	if len(argSets) == 0 {
 		argSets = [][]interface{}{nil}
 	}
-	return startArrowQuery(ctx, conn, query, argSets, func() {})
+	return startArrowQuery(ctx, ctx, conn, query, 0, argSets, func() {})
 }
 
 func scalarToIFace(s scalar.Scalar) (interface{}, error) {
@@ -758,7 +803,7 @@ func (s *SQLiteFlightSQLServer) DoPutPreparedStatementQuery(_ context.Context, c
 	if !ok || stmt == nil || stmt.closed.Load() {
 		return nil, status.Error(codes.InvalidArgument, "prepared statement not found")
 	}
-	if err := catalog.RejectSensitiveSQL(stmt.query); err != nil {
+	if err := s.validateQuery(stmt.query); err != nil {
 		return nil, err
 	}
 	args, err := getParamsForStatement(rdr)
@@ -776,6 +821,9 @@ func (s *SQLiteFlightSQLServer) DoPutPreparedStatementQuery(_ context.Context, c
 }
 
 func (s *SQLiteFlightSQLServer) DoPutPreparedStatementUpdate(ctx context.Context, cmd flightsql.PreparedStatementUpdate, rdr flight.MessageReader) (int64, error) {
+	if s.options.ReadOnly {
+		return 0, errReadOnly
+	}
 	val, ok := s.prepared.Load(string(cmd.GetPreparedStatementHandle()))
 	if !ok {
 		return 0, status.Error(codes.InvalidArgument, "prepared statement not found")
@@ -863,7 +911,7 @@ func (s *SQLiteFlightSQLServer) DoGetPrimaryKeys(ctx context.Context, cmd flight
 	fmt.Fprintf(&b, " and table_name LIKE '%s'", cmd.Table)
 
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, b.String())
+		return s.managedStatelessQuery(ctx, b.String(), 0)
 	}
 	return doGetQueryWithInitializer(ctx, s.initializeStorage, s.db, b.String(), schema_ref.PrimaryKeys)
 }
@@ -882,7 +930,7 @@ func (s *SQLiteFlightSQLServer) DoGetImportedKeys(ctx context.Context, ref fligh
 	}
 	query := prepareQueryForGetKeys(filter)
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, query)
+		return s.managedStatelessQuery(ctx, query, 0)
 	}
 	return doGetQueryWithInitializer(ctx, s.initializeStorage, s.db, query, schema_ref.ImportedKeys)
 }
@@ -901,7 +949,7 @@ func (s *SQLiteFlightSQLServer) DoGetExportedKeys(ctx context.Context, ref fligh
 	}
 	query := prepareQueryForGetKeys(filter)
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, query)
+		return s.managedStatelessQuery(ctx, query, 0)
 	}
 	return doGetQueryWithInitializer(ctx, s.initializeStorage, s.db, query, schema_ref.ExportedKeys)
 }
@@ -930,7 +978,7 @@ func (s *SQLiteFlightSQLServer) DoGetCrossReference(ctx context.Context, cmd fli
 	}
 	query := prepareQueryForGetKeys(filter)
 	if s.provider != nil {
-		return s.managedStatelessQuery(ctx, query)
+		return s.managedStatelessQuery(ctx, query, 0)
 	}
 	return doGetQueryWithInitializer(ctx, s.initializeStorage, s.db, query, schema_ref.ExportedKeys)
 }

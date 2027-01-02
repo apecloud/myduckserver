@@ -60,6 +60,7 @@ type DatabaseProvider struct {
 	dsn                        string
 	externalProcedureRegistry  sql.ExternalStoredProcedureRegistry
 	duckLake                   *duckLakeRuntime
+	readOnly                   bool
 	ready                      bool
 }
 
@@ -167,12 +168,16 @@ func NewDBProvider(defaultTimeZone, dataDir, defaultDB string, options ...Provid
 	if err != nil {
 		return nil, err
 	}
+	if duckLake != nil {
+		duckLake.readOnly = providerOptions.readOnly
+	}
 	prov = &DatabaseProvider{
 		mu:                        &sync.RWMutex{},
 		defaultTimeZone:           defaultTimeZone,
 		externalProcedureRegistry: sql.NewExternalStoredProcedureRegistry(), // This has no effect, just to satisfy the upper layer interface
 		dataDir:                   dataDir,
 		duckLake:                  duckLake,
+		readOnly:                  providerOptions.readOnly,
 	}
 
 	if defaultDB == "" || defaultDB == "memory" {
@@ -189,11 +194,9 @@ func NewDBProvider(defaultTimeZone, dataDir, defaultDB string, options ...Provid
 		return nil, err
 	}
 
-	bootQueries := []string{
-		"INSTALL icu",
-		"LOAD icu",
-		"INSTALL postgres_scanner",
-		"LOAD postgres_scanner",
+	bootQueries := []string{"INSTALL icu", "LOAD icu"}
+	if !prov.readOnly {
+		bootQueries = append(bootQueries, "INSTALL postgres_scanner", "LOAD postgres_scanner")
 	}
 
 	for _, q := range bootQueries {
@@ -214,8 +217,41 @@ func NewDBProvider(defaultTimeZone, dataDir, defaultDB string, options ...Provid
 		return nil, err
 	}
 
+	if prov.readOnly {
+		if err := prov.lockReadOnly(); err != nil {
+			_ = prov.closeLocked()
+			return nil, err
+		}
+	}
 	prov.ready = true
 	return prov, nil
+}
+
+// lockReadOnly runs once before publishing a connector. Extensions, the S3
+// secret, attached catalogs and access settings are shared by its connections.
+func (prov *DatabaseProvider) lockReadOnly() error {
+	ctx := mycontext.WithRecoveryQuery(context.Background())
+	conn, err := prov.storage.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if lake := prov.duckLake; lake != nil {
+		if err := conn.Raw(func(raw any) error {
+			return lake.initialize(ctx, raw.(driver.ExecerContext))
+		}); err != nil {
+			return err
+		}
+		if prov.duckLakeObjectStorageEnabled() {
+			if _, err := conn.ExecContext(ctx, "SET allowed_paths = ["+duckDBStringLiteral(lake.config.MetadataPath)+"]; SET allowed_directories = ["+duckDBStringLiteral(lake.config.DataPath)+"]"); err != nil {
+				return err
+			}
+		}
+	}
+	_, err = conn.ExecContext(ctx, `SET enable_external_access = false;
+        SET allowed_configs = ['TimeZone'];
+        SET lock_configuration = true`)
+	return err
 }
 
 func (prov *DatabaseProvider) openStorage(readOnly bool) error {
@@ -1712,7 +1748,7 @@ FROM ducklake_delete_orphaned_files('__myduck_ducklake', cleanup_all => true)`
 // newly acquired service connection. It is a compatibility entry point for
 // maintenance callers that do not already hold a session connection.
 func (prov *DatabaseProvider) CleanupDuckLakeOrphans(ctx context.Context) error {
-	if prov == nil || prov.duckLake == nil || !prov.duckLakeObjectStorageEnabled() {
+	if prov == nil || prov.readOnly || prov.duckLake == nil || !prov.duckLakeObjectStorageEnabled() {
 		return nil
 	}
 	if poisonErr := prov.duckLakeGenerationPoisonError(); poisonErr != nil {
@@ -1741,7 +1777,7 @@ func (prov *DatabaseProvider) CleanupDuckLakeOrphans(ctx context.Context) error 
 // only after that transaction has become inactive, and should pass the same
 // connection so cleanup cannot acquire a second pooled connection.
 func (prov *DatabaseProvider) CleanupDuckLakeOrphansOnConn(ctx context.Context, conn *stdsql.Conn) error {
-	if prov == nil || prov.duckLake == nil || !prov.duckLakeObjectStorageEnabled() {
+	if prov == nil || prov.readOnly || prov.duckLake == nil || !prov.duckLakeObjectStorageEnabled() {
 		return nil
 	}
 	if poisonErr := prov.duckLakeGenerationPoisonError(); poisonErr != nil {
@@ -2028,6 +2064,9 @@ func (prov *DatabaseProvider) initializeConnection(ctx context.Context, conn *st
 	if err := prov.duckLakeConnectionAdmissionError(ctx); err != nil {
 		return err
 	}
+	if prov.readOnly {
+		return nil
+	}
 	return conn.Raw(func(driverConn any) error {
 		execer, ok := driverConn.(driver.ExecerContext)
 		if !ok {
@@ -2176,6 +2215,11 @@ func (prov *DatabaseProvider) Restart(readOnly bool) (err error) {
 	recoveryCtx := mycontext.WithRecoveryQuery(context.Background())
 	if err := prov.openStorageWithContext(readOnly, recoveryCtx); err != nil {
 		return err
+	}
+	if prov.readOnly {
+		if err := prov.lockReadOnly(); err != nil {
+			return errors.Join(err, prov.closeLocked())
+		}
 	}
 	// openStorageWithContext performs recovery initialization on the exact
 	// attach/replay connection. No second pool connection is warmed here.

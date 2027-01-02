@@ -83,7 +83,7 @@ func TestMyHandlerConnectionClosedPreservesReplacementConnection(t *testing.T) {
 		builder,
 		nil,
 		func(h mysql.Handler) (mysql.Handler, error) {
-			wrapped, wrapErr := WrapHandler(provider, engine, nil, false)(h)
+			wrapped, wrapErr := WrapHandler(provider, engine, nil, false, 0)(h)
 			if wrapErr == nil {
 				handler = wrapped.(*MyHandler)
 			}
@@ -131,4 +131,31 @@ func TestMyHandlerConnectionClosedPreservesReplacementConnection(t *testing.T) {
 	var got int
 	require.NoError(t, replacementSession.replacement.QueryRowContext(context.Background(), "SELECT 1").Scan(&got))
 	require.Equal(t, 1, got)
+}
+
+// Use a handler with no engine: preflight must reject the complete wire
+// batch before parsing, beginning a transaction or invoking any callback.
+func TestMyHandlerReadOnlyEntrypoints(t *testing.T) {
+	h := &MyHandler{readOnly: true}
+	ctx := context.Background()
+	c := &mysql.Conn{}
+	const q = "SELECT 1; COPY t TO 'x'"
+	data := &mysql.PrepareData{PrepareStmt: q}
+	rejected := func(err error) {
+		t.Helper()
+		require.True(t, sql.ErrReadOnly.Is(err), "%v", err)
+	}
+	rest, err := h.ComMultiQuery(ctx, c, q, nil)
+	rejected(err)
+	require.Empty(t, rest)
+	rejected(h.ComQuery(ctx, c, q, nil))
+	rejected(h.ComStmtExecute(ctx, c, data, nil))
+	_, err = h.ComPrepare(ctx, c, q, data)
+	rejected(err)
+	_, _, err = h.ComPrepareParsed(ctx, c, q, nil, data)
+	rejected(err)
+	_, _, err = h.ComBind(ctx, c, q, nil, data)
+	rejected(err)
+	rejected(h.ComExecuteBound(ctx, c, q, nil, nil))
+	rejected(h.ComParsedQuery(ctx, c, q, nil, nil))
 }

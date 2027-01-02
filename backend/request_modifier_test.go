@@ -167,21 +167,3 @@ func TestExposeReplicaFilePositionLeavesGTIDStatus(t *testing.T) {
 	require.Equal(t, "INVALID", modified.Rows[0][0].ToString())
 	require.Equal(t, "0", modified.Rows[0][1].ToString())
 }
-
-func TestIsWriteQueryText(t *testing.T) {
-	cases := []struct {
-		name  string
-		query string
-		write bool
-	}{
-		{name: "select", query: "SELECT 1", write: false},
-		{name: "create table", query: "CREATE OR REPLACE TABLE t (id INT)", write: true},
-		{name: "versioned drop routine", query: "/*!50003 DROP FUNCTION IF EXISTS f */", write: true},
-		{name: "line comment", query: "-- dump\nINSERT INTO t VALUES (1)", write: true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.write, IsWriteQueryText(tc.query))
-		})
-	}
-}

@@ -29,7 +29,7 @@ func RejectSensitiveSQL(query string) error {
 // quoted identifiers, dollar-quoted strings, and multi-statements must all be
 // handled consistently at the protocol boundary.
 func IsSensitiveSQL(query string) bool {
-	for _, statement := range splitSQLStatements(query, nil, false) {
+	for _, statement := range splitSQLStatements(query, nil, dialectSensitive) {
 		if sensitiveStatement(statement) {
 			return true
 		}
@@ -60,13 +60,18 @@ type sqlToken struct {
 	string bool
 }
 
-func splitSQLStatements(query string, redactExecutable *bool, mysqlBackslashEscapes bool) [][]sqlToken {
+func splitSQLStatements(query string, redactExecutable *bool, dialect SQLDialect) [][]sqlToken {
+	// The existing sensitive-SQL and audit scans deliberately use mixed
+	// dialect rules. Only the read-only gate selects a wire dialect.
+	pg := dialect == DialectPostgres
+	mysql := dialect == DialectMySQL && redactExecutable == nil
 	var statements [][]sqlToken
 	current := make([]sqlToken, 0, 16)
 	flush := func() {
-		if len(current) > 0 {
+		// Retain leading/trailing separators inside MySQL executable comments.
+		if len(current) > 0 || mysql {
 			statements = append(statements, current)
-			current = make([]sqlToken, 0, 16)
+			current = nil
 		}
 	}
 
@@ -81,10 +86,10 @@ func splitSQLStatements(query string, redactExecutable *bool, mysqlBackslashEsca
 		case r == ';':
 			flush()
 			i++
-		case r == '#' || isDashCommentStart(query, i):
+		case pg && strings.HasPrefix(query[i:], "--"), !pg && (r == '#' || isDashCommentStart(query, i)):
 			i = skipLineComment(query, i)
 		case r == '/' && i+1 < len(query) && query[i+1] == '*':
-			if i+2 < len(query) && query[i+2] == '!' {
+			if !pg && i+2 < len(query) && query[i+2] == '!' {
 				// MySQL executable comments are parsed and executed by the
 				// server. Strip the optional version prefix and scan the embedded
 				// SQL in the same statement context. This lets compatibility
@@ -101,12 +106,12 @@ func splitSQLStatements(query string, redactExecutable *bool, mysqlBackslashEsca
 				end += i + 3
 				body := query[i+3 : end]
 				body = stripMySQLExecutableVersion(body)
-				embeddedStatements := splitSQLStatements(body, redactExecutable, mysqlBackslashEscapes)
+				embeddedStatements := splitSQLStatements(body, redactExecutable, dialect)
 				for n, embedded := range embeddedStatements {
 					if redactExecutable != nil && executableStorageCommand(embedded) {
 						*redactExecutable = true
 					}
-					if sensitiveStatement(embedded) {
+					if !mysql && sensitiveStatement(embedded) {
 						// Keep a marker when the embedded statement itself is
 						// service-managed. The surrounding statement may begin with
 						// a harmless verb (for example SELECT), so checking only the
@@ -122,13 +127,15 @@ func splitSQLStatements(query string, redactExecutable *bool, mysqlBackslashEsca
 				i = end + 2
 				continue
 			}
-			i = skipBlockComment(query, i)
-		case r == '\'' || r == '"' || r == '`':
-			tok, next := scanQuoted(query, i, byte(r), mysqlBackslashEscapes)
+			i = skipBlockComment(query, i, pg)
+		case r == '\'' || r == '"' || !pg && r == '`':
+			escape := dialect == DialectMySQL || (pg && r == '\'' && i > 0 &&
+				(query[i-1] == 'e' || query[i-1] == 'E') && (i == 1 || !isWordPart(query[i-2])))
+			tok, next := scanQuoted(query, i, byte(r), escape)
 			current = append(current, tok)
 			i = next
 		case r == '$':
-			if tagEnd := dollarQuoteStart(query, i); tagEnd > i {
+			if tagEnd := dollarQuoteStart(query, i); !mysql && tagEnd > i {
 				tok, next := scanDollarQuoted(query, i, tagEnd)
 				current = append(current, tok)
 				i = next
@@ -179,14 +186,18 @@ func isDashCommentStart(query string, start int) bool {
 	return unicode.IsSpace(r)
 }
 
-func skipBlockComment(query string, start int) int {
-	// Treat the first closing delimiter as the end of the comment. PostgreSQL
-	// accepts nested block comments, but MySQL does not; recognizing nested
-	// openers here could hide a sensitive statement after the first `*/` when
-	// the same text is routed through both protocol parsers.
+func skipBlockComment(query string, start int, nested bool) int {
+	depth := 1
 	for i := start + 2; i+1 < len(query); i++ {
-		if query[i] == '*' && query[i+1] == '/' {
-			return i + 2
+		if nested && query[i] == '/' && query[i+1] == '*' {
+			depth++
+			i++
+		} else if query[i] == '*' && query[i+1] == '/' {
+			depth--
+			if depth == 0 {
+				return i + 2
+			}
+			i++
 		}
 	}
 	return len(query)
@@ -578,7 +589,11 @@ func isLegacyObjectStorageSQL(query string, mysqlBackslashEscapes bool) bool {
 	// Record storage verbs before the lexer folds the executable comment
 	// into its surrounding statement. This signal is used only for audit.
 	var redactExecutable bool
-	statements := splitSQLStatements(query, &redactExecutable, mysqlBackslashEscapes)
+	dialect := dialectSensitive
+	if mysqlBackslashEscapes {
+		dialect = DialectMySQL
+	}
+	statements := splitSQLStatements(query, &redactExecutable, dialect)
 	if redactExecutable {
 		return true
 	}

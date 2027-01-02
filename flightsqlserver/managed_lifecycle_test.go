@@ -14,6 +14,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type testStatementQueryTicket struct{ handle []byte }
@@ -311,4 +313,89 @@ func TestManagedFlightSQLCloseCleansHandlesWithoutClosingProvider(t *testing.T) 
 	require.NoError(t, provider.Storage().PingContext(ctx))
 	_, err = server.DoPutCommandStatementUpdate(ctx, testStatementUpdate{query: "SELECT 1"})
 	require.ErrorIs(t, err, catalog.ErrExternalSessionClosed)
+}
+
+func TestReadOnlyFlightSQL(t *testing.T) {
+	provider, err := catalog.NewDBProvider("", t.TempDir(), "flight", catalog.WithReadOnly(true))
+	require.NoError(t, err)
+	defer provider.Close()
+	server, err := NewSQLiteFlightSQLServerWithProvider(provider, ServerOptions{ReadOnly: true, QueryTimeout: 200 * time.Millisecond, QueryRowLimit: 10000})
+	require.NoError(t, err)
+	defer server.Close()
+	ctx := context.Background()
+	denied := func(err error) {
+		t.Helper()
+		require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+	}
+	for _, q := range []string{
+		"SELECT 1; INSERT INTO t VALUES (1)", "WITH t AS (DELETE FROM t RETURNING *) SELECT * FROM t",
+		"DESC ANALYZE DELETE FROM t", "COPY t TO STDOUT", "SET PASSWORD='x'", "SELECT load_file('x')",
+		"SELECT ('s').nextval()", "SELECT * FROM query('SELECT 1')", "SELECT * FROM query_table('x')",
+		"SELECT json_execute_serialized_sql('x')",
+	} {
+		_, err := server.GetFlightInfoStatement(ctx, testStatementUpdate{query: q}, nil)
+		denied(err)
+		_, _, err = server.DoGetStatement(ctx, managedQueryTicket(t, q))
+		denied(err)
+		_, err = server.CreatePreparedStatement(ctx, testCreatePreparedRequest{query: q})
+		denied(err)
+	}
+	_, err = server.DoPutCommandStatementUpdate(ctx, testStatementUpdate{query: "SELECT 1"})
+	denied(err)
+	_, err = server.DoPutPreparedStatementUpdate(ctx, testPreparedCommand{}, nil)
+	denied(err)
+	_, err = server.DoPutCommandStatementIngest(ctx, nil, nil)
+	denied(err)
+	_, err = server.DoPutCommandSubstraitPlan(ctx, nil)
+	denied(err)
+	require.EqualValues(t, 42, managedQueryInt64(t, server, "SELECT 42::BIGINT"))
+
+	prepared, err := server.CreatePreparedStatement(ctx, testCreatePreparedRequest{query: "SELECT ?::BIGINT FROM range(6000)"})
+	require.NoError(t, err)
+	command := testPreparedCommand{handle: prepared.Handle}
+	params := oneIntMessageReader(t, 42)
+	defer params.Release()
+	_, err = server.DoPutPreparedStatementQuery(ctx, command, params, nil)
+	require.NoError(t, err)
+	_, chunks, err := server.DoGetPreparedStatement(ctx, command)
+	require.NoError(t, err)
+	require.NoError(t, drainFlightChunks(chunks))
+	state, _ := server.prepared.Load(string(prepared.Handle))
+	stmt := state.(*Statement)
+	stmt.params = append(stmt.params, []any{int64(43)})
+	_, chunks, err = server.DoGetPreparedStatement(ctx, command)
+	require.NoError(t, err)
+	require.ErrorContains(t, drainFlightChunks(chunks), "configured row limit of 10000")
+	stmt.query = "DELETE FROM t"
+	_, _, err = server.DoGetPreparedStatement(ctx, command)
+	denied(err)
+	_, err = server.DoPutPreparedStatementQuery(ctx, command, nil, nil)
+	denied(err)
+	require.NoError(t, server.ClosePreparedStatement(ctx, command))
+
+	_, chunks, err = server.DoGetStatement(ctx, managedQueryTicket(t, "SELECT * FROM range(10001)"))
+	require.NoError(t, err)
+	require.ErrorContains(t, drainFlightChunks(chunks), "configured row limit of 10000")
+	_, _, err = server.DoGetStatement(ctx, managedQueryTicket(t, "SELECT sum(i) FROM range(20000000000) t(i)"))
+	require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+	_, chunks, err = server.DoGetStatement(ctx, managedQueryTicket(t, "SELECT * FROM range(9000)"))
+	require.NoError(t, err)
+	time.Sleep(300 * time.Millisecond)
+	require.Equal(t, codes.DeadlineExceeded, status.Code(drainFlightChunks(chunks)))
+	require.EqualValues(t, 42, managedQueryInt64(t, server, "SELECT 42::BIGINT"))
+
+	// A stalled reader must not block shutdown while the error chunk waits
+	// for space behind previously sent record batches.
+	_, chunks, err = server.DoGetStatement(ctx, managedQueryTicket(t, "SELECT * FROM range(9000)"))
+	require.NoError(t, err)
+	time.Sleep(300 * time.Millisecond)
+	closed := make(chan error, 1)
+	go func() { closed <- server.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Error("Close blocked on an unread stream")
+	}
+	_ = drainFlightChunks(chunks)
 }

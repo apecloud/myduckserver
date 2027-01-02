@@ -30,8 +30,16 @@ func (s *SQLiteFlightSQLServer) beginManagedRequest(ctx context.Context) (contex
 		return nil, nil, fmt.Errorf("FlightSQL provider lifecycle is unavailable")
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
-	requestCtx, cancel := context.WithCancel(ctx)
-	request := &managedFlightRequest{cancel: cancel, done: make(chan struct{})}
+	// A query deadline must still allow the terminal error to reach Arrow.
+	// Client cancellation and server shutdown stop both the query and delivery.
+	streamCtx, stop := context.WithCancel(ctx)
+	requestCtx, cancel := streamCtx, stop
+	if s.options.QueryTimeout > 0 {
+		timed, cancelTimer := context.WithTimeout(streamCtx, s.options.QueryTimeout)
+		requestCtx = timed
+		cancel = func() { cancelTimer(); stop() }
+	}
+	request := &managedFlightRequest{streamCtx: streamCtx, cancel: cancel, done: make(chan struct{})}
 	s.requestMu.Lock()
 	if s.closed {
 		s.requestMu.Unlock()
@@ -106,9 +114,9 @@ func requireExternalTransaction(actual, expected *sql.Tx) error {
 func (s *SQLiteFlightSQLServer) managedStatelessQuery(
 	ctx context.Context,
 	query string,
-	args ...interface{},
+	limit uint64,
 ) (*arrow.Schema, <-chan flight.StreamChunk, error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := s.validateQuery(query); err != nil {
 		return nil, nil, err
 	}
 	ctx, request, err := s.beginManagedRequest(ctx)
@@ -137,7 +145,7 @@ func (s *SQLiteFlightSQLServer) managedStatelessQuery(
 		_ = session.Close()
 		s.finishManagedRequest(request)
 	}
-	return startArrowQuery(ctx, conn, query, [][]interface{}{args}, terminal)
+	return startArrowQuery(ctx, request.streamCtx, conn, query, limit, [][]interface{}{nil}, terminal)
 }
 
 func (s *SQLiteFlightSQLServer) managedTablesQuery(
@@ -170,7 +178,7 @@ func (s *SQLiteFlightSQLServer) managedTablesQuery(
 		return nil, nil, catalog.ErrExternalSessionTransactionMismatch
 	}
 	if !includeSchema {
-		return startArrowQuery(ctx, conn, query, [][]interface{}{nil}, terminal)
+		return startArrowQuery(ctx, request.streamCtx, conn, query, 0, [][]interface{}{nil}, terminal)
 	}
 	return startMaterializedTablesQuery(ctx, s.Alloc, conn, query, terminal)
 }
@@ -322,7 +330,7 @@ func (s *SQLiteFlightSQLServer) managedPreparedQuery(
 		s.finishManagedRequest(request)
 		return nil, nil, status.Error(codes.InvalidArgument, "prepared statement not found")
 	}
-	if err := catalog.RejectSensitiveSQL(stmt.query); err != nil {
+	if err := s.validateQuery(stmt.query); err != nil {
 		s.finishManagedRequest(request)
 		return nil, nil, err
 	}
@@ -363,7 +371,7 @@ func (s *SQLiteFlightSQLServer) managedPreparedQuery(
 		release()
 		s.finishManagedRequest(request)
 	}
-	return startArrowQuery(ctx, conn, query, argSets, terminal)
+	return startArrowQuery(ctx, request.streamCtx, conn, query, s.options.QueryRowLimit, argSets, terminal)
 }
 
 func (s *SQLiteFlightSQLServer) managedPreparedUpdate(
@@ -504,9 +512,10 @@ func (s *SQLiteFlightSQLServer) endManagedTransaction(ctx context.Context, req f
 // callback; returning it and consuming a reader later can cross connection and
 // storage-generation teardown.
 func startArrowQuery(
-	ctx context.Context,
+	ctx, rpcCtx context.Context,
 	conn *sql.Conn,
 	query string,
+	limit uint64,
 	argSets [][]interface{},
 	terminal func(),
 ) (*arrow.Schema, <-chan flight.StreamChunk, error) {
@@ -518,25 +527,28 @@ func startArrowQuery(
 	go func() {
 		defer terminal()
 		setupSent := false
-		streamOwnsChannel := false
+		var err error
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				err := fmt.Errorf("panic while reading FlightSQL Arrow result: %v", recovered)
-				if !setupSent {
-					setup <- arrowQuerySetup{err: err}
-				} else if !streamOwnsChannel {
-					select {
-					case chunks <- flight.StreamChunk{Err: err}:
-					case <-ctx.Done():
-					}
+				err = fmt.Errorf("panic while reading FlightSQL Arrow result: %v", recovered)
+			}
+			// The server deadline does not cancel the caller's RPC. Arrow
+			// interprets a closed channel without an error as a complete result.
+			if ctx.Err() == context.DeadlineExceeded {
+				err = status.FromContextError(ctx.Err()).Err()
+			}
+			if !setupSent {
+				setup <- arrowQuerySetup{err: err}
+			} else if err != nil {
+				select {
+				case chunks <- flight.StreamChunk{Err: err}:
+				case <-rpcCtx.Done():
 				}
 			}
-			if !streamOwnsChannel {
-				close(chunks)
-			}
+			close(chunks)
 		}()
 
-		err := conn.Raw(func(driverConn any) error {
+		err = conn.Raw(func(driverConn any) error {
 			raw, ok := driverConn.(driver.Conn)
 			if !ok {
 				return fmt.Errorf("unexpected DuckDB driver connection type %T", driverConn)
@@ -561,16 +573,8 @@ func startArrowQuery(
 			}
 			setup <- arrowQuerySetup{schema: readers[0].Schema()}
 			setupSent = true
-			streamOwnsChannel = true
-			streamArrowReaders(ctx, readers, chunks)
-			return nil
+			return streamArrowReaders(ctx, readers, chunks, limit)
 		})
-		if !setupSent {
-			if err == nil {
-				err = fmt.Errorf("FlightSQL Arrow query returned without a result")
-			}
-			setup <- arrowQuerySetup{err: err}
-		}
 	}()
 	result := <-setup
 	if result.err != nil {
@@ -579,40 +583,36 @@ func startArrowQuery(
 	return result.schema, chunks, nil
 }
 
-func streamArrowReaders(ctx context.Context, readers []array.RecordReader, chunks chan<- flight.StreamChunk) {
-	defer close(chunks)
+func streamArrowReaders(ctx context.Context, readers []array.RecordReader, chunks chan<- flight.StreamChunk, limit uint64) error {
 	defer func() {
 		for _, rdr := range readers {
 			rdr.Release()
 		}
 	}()
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			select {
-			case chunks <- flight.StreamChunk{Err: fmt.Errorf("panic while reading FlightSQL Arrow result: %v", recovered)}:
-			case <-ctx.Done():
-			}
-		}
-	}()
+	var rows uint64
 	for _, rdr := range readers {
 		for rdr.Next() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			record := rdr.RecordBatch()
+			rows += uint64(record.NumRows())
+			if limit > 0 && rows > limit {
+				return status.Errorf(codes.ResourceExhausted, "query returned more than the configured row limit of %d", limit)
+			}
 			record.Retain()
 			select {
 			case chunks <- flight.StreamChunk{Data: record}:
 			case <-ctx.Done():
 				record.Release()
-				return
+				return ctx.Err()
 			}
 		}
 		if err := rdr.Err(); err != nil {
-			select {
-			case chunks <- flight.StreamChunk{Err: err}:
-			case <-ctx.Done():
-			}
-			return
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
 // DoGetTables needs additional queries while iterating its first result. Fully

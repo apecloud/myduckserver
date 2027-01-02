@@ -87,6 +87,7 @@ type DuckHandler struct {
 	e                 *sqle.Engine
 	sm                *server.SessionManager
 	readTimeout       time.Duration
+	queryTimeout      time.Duration
 	encodeLoggedQuery bool
 	connectionHandler *ConnectionHandler
 }
@@ -147,11 +148,8 @@ func (h *DuckHandler) ComExecuteBound(ctx context.Context, conn *mysql.Conn, por
 			return err
 		}
 	}
-	if err := h.rejectReadOnly(portal.Statement); err != nil {
-		return err
-	}
 	err := h.doQuery(ctx, conn, portal.Statement.String, portal.Statement.QueryForAudit(), portal.Statement.AST, portal.Stmt, portal.Vars, portal.ResultFormatCodes, ExtendedQueryMode, h.executeBoundPlan, callback)
-	if err != nil {
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		err = sql.CastSQLError(err)
 	}
 
@@ -161,9 +159,6 @@ func (h *DuckHandler) ComExecuteBound(ctx context.Context, conn *mysql.Conn, por
 // ComPrepareParsed implements the Handler interface.
 func (h *DuckHandler) ComPrepareParsed(ctx context.Context, c *mysql.Conn, query string, parsed tree.Statement) (*duckdb.Stmt, []uint32, []pgproto3.FieldDescription, error) {
 	if err := catalog.RejectSensitiveSQL(query); err != nil {
-		return nil, nil, nil, err
-	}
-	if err := h.rejectReadOnly(ConvertedStatement{String: query, AST: parsed}); err != nil {
 		return nil, nil, nil, err
 	}
 	// DuckDB's official Go binding exposes prepared statement parameter types but not result types.
@@ -320,21 +315,11 @@ func (h *DuckHandler) ComQuery(ctx context.Context, c *mysql.Conn, query string,
 			return err
 		}
 	}
-	if err := h.rejectReadOnly(ConvertedStatement{String: query, AST: parsed}); err != nil {
-		return err
-	}
 	err := h.doQuery(ctx, c, query, auditQuery, parsed, nil, nil, nil, SimpleQueryMode, h.executeQuery, callback)
-	if err != nil {
+	if err != nil && !errors.Is(err, context.DeadlineExceeded) {
 		err = sql.CastSQLError(err)
 	}
 	return err
-}
-
-func (h *DuckHandler) rejectReadOnly(statement ConvertedStatement) error {
-	if h.connectionHandler == nil {
-		return nil
-	}
-	return h.connectionHandler.rejectReadOnly(statement)
 }
 
 // isPostgresTransactionControl identifies statements whose lifecycle is owned
@@ -866,6 +851,16 @@ func (h *DuckHandler) doQuery(ctx context.Context, c *mysql.Conn, query string, 
 		}()
 	}
 
+	if h.queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.queryTimeout)
+		defer func() {
+			if ctx.Err() == context.DeadlineExceeded {
+				returnErr = ctx.Err()
+			}
+			cancel()
+		}()
+	}
 	sqlCtx, err := h.sm.NewContextWithQuery(ctx, c, redactedQuery)
 	if err != nil {
 		return err
@@ -890,16 +885,11 @@ func (h *DuckHandler) doQuery(ctx context.Context, c *mysql.Conn, query string, 
 	sqlCtx.GetLogger().Debugf("Starting query")
 	sqlCtx.GetLogger().Tracef("beginning execution")
 
-	oCtx := ctx
-
-	// TODO: it would be nice to put this logic in the engine, not the handler, but we don't want the process to be
-	//  marked done until we're done spooling rows over the wire
-	ctx, err = sqlCtx.ProcessList.BeginQuery(sqlCtx, query)
-	defer func() {
-		if err != nil && ctx != nil {
-			sqlCtx.ProcessList.EndQuery(sqlCtx)
-		}
-	}()
+	sqlCtx, err = sqlCtx.ProcessList.BeginQuery(sqlCtx, query)
+	if err != nil {
+		return err
+	}
+	defer sqlCtx.ProcessList.EndQuery(sqlCtx)
 
 	schema, rowIter, qFlags, err := queryExec(sqlCtx, query, parsed, stmt, vars)
 	if err != nil {
@@ -954,9 +944,6 @@ func (h *DuckHandler) doQuery(ctx context.Context, c *mysql.Conn, query string, 
 	if err != nil {
 		return err
 	}
-
-	// errGroup context is now canceled
-	ctx = oCtx
 
 	sqlCtx.GetLogger().Debugf("Query finished in %d ms", time.Since(start).Milliseconds())
 
@@ -1662,7 +1649,7 @@ func (h *DuckHandler) resultForDefaultIter(ctx *sql.Context, schema sql.Schema, 
 		for {
 			select {
 			case <-ctx.Done():
-				return nil
+				return ctx.Err()
 			default:
 				row, err := iter.Next(ctx)
 				if err == io.EOF {
@@ -1674,7 +1661,7 @@ func (h *DuckHandler) resultForDefaultIter(ctx *sql.Context, schema sql.Schema, 
 				select {
 				case rowChan <- row:
 				case <-ctx.Done():
-					return nil
+					return ctx.Err()
 				}
 			}
 		}
@@ -1712,7 +1699,7 @@ func (h *DuckHandler) resultForDefaultIter(ctx *sql.Context, schema sql.Schema, 
 
 			select {
 			case <-ctx.Done():
-				return nil
+				return ctx.Err()
 			case row, ok := <-rowChan:
 				if !ok {
 					return nil

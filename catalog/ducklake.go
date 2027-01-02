@@ -190,7 +190,17 @@ func verifyDuckLakeExtensions(extensionDir string, manifest []ExtensionArtifact,
 type ProviderOption func(*providerOptions) error
 
 type providerOptions struct {
+	readOnly bool
 	duckLake configuration.DuckLakeConfig
+}
+
+// WithReadOnly restricts client access on every storage generation. The main
+// catalog remains writable for replication.
+func WithReadOnly(readOnly bool) ProviderOption {
+	return func(options *providerOptions) error {
+		options.readOnly = readOnly
+		return nil
+	}
 }
 
 // WithDuckLakeConfig enables the service-managed DuckLake connection layer.
@@ -208,6 +218,7 @@ func WithDuckLakeServiceConfig(config configuration.DuckLakeServiceConfig) Provi
 }
 
 type duckLakeRuntime struct {
+	readOnly     bool
 	config       configuration.DuckLakeConfig
 	manifest     []ExtensionArtifact
 	initializeMu sync.Mutex
@@ -1800,6 +1811,10 @@ func (rt *duckLakeRuntime) EnsureAttached(ctx context.Context, conn driver.Conn,
 	if strings.TrimSpace(rt.config.MetadataPath) == "" || strings.TrimSpace(rt.config.DataPath) == "" {
 		return fmt.Errorf("ducklake metadata and data paths are required for object tables")
 	}
+	if rt.readOnly {
+		// The service attached this catalog before locking the connector.
+		return nil
+	}
 	if err := rt.initializeForConn(ctx, conn, execer); err != nil {
 		return err
 	}
@@ -1849,7 +1864,10 @@ func (rt *duckLakeRuntime) attachLocked(ctx context.Context, key any, execer dri
 	if err != nil {
 		return newDuckLakeInitError(duckLakeStageAttach, "", err)
 	}
-	attach := duckLakeAttachSQL(metadata, dataPath, missing)
+	if rt.readOnly && missing {
+		return newDuckLakeInitError(duckLakeStageAttach, "", os.ErrNotExist)
+	}
+	attach := duckLakeAttachSQL(metadata, dataPath, missing, rt.readOnly)
 	if _, err := execer.ExecContext(ctx, attach, nil); err != nil {
 		return newDuckLakeInitError(duckLakeStageAttach, "", err)
 	}
@@ -1907,9 +1925,11 @@ func duckLakeCatalogMissing(path string) (bool, error) {
 	return false, err
 }
 
-func duckLakeAttachSQL(metadata, dataPath string, catalogMissing bool) string {
+func duckLakeAttachSQL(metadata, dataPath string, catalogMissing, readOnly bool) string {
 	opts := "DATA_PATH " + duckDBStringLiteral(dataPath) + ", DATA_INLINING_ROW_LIMIT 0"
-	if catalogMissing {
+	if readOnly {
+		opts += ", READ_ONLY"
+	} else if catalogMissing {
 		opts += ", CREATE_IF_NOT_EXISTS true"
 	}
 	return "ATTACH IF NOT EXISTS " + duckDBStringLiteral("ducklake:"+metadata) +

@@ -31,7 +31,6 @@ import (
 	"sync/atomic"
 
 	"github.com/apecloud/myduckserver/adapter"
-	"github.com/apecloud/myduckserver/backend"
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/apecloud/myduckserver/mycontext"
 	"github.com/cockroachdb/cockroachdb-parser/pkg/sql/parser"
@@ -878,10 +877,7 @@ func (h *ConnectionHandler) handleQuery(message *pgproto3.Query) (endOfMessages 
 	// Sensitive SQL is normally rejected before any parser or shortcut. In a
 	// failed transaction, preserve PostgreSQL's 25P02 contract even for a
 	// sensitive payload, while still keeping the lexical security gate first.
-	if h.readyForQueryStatus() == ReadyForQueryTransactionIndicator_FailedTransactionBlock && catalog.IsSensitiveSQL(message.String) {
-		return true, postgresFailedTransactionError()
-	}
-	if err := catalog.RejectSensitiveSQL(message.String); err != nil {
+	if err := h.validateQuery(message.String); err != nil {
 		return true, err
 	}
 
@@ -970,10 +966,7 @@ func (h *ConnectionHandler) handleQuery(message *pgproto3.Query) (endOfMessages 
 		if ensureErr := h.ensureImplicitPostgresTransaction(statement); ensureErr != nil {
 			return true, ensureErr
 		}
-		if statementErr := h.rejectReadOnly(statement); statementErr != nil {
-			h.recordTransactionResult(statement.AST, statementErr)
-			return true, statementErr
-		}
+
 		// Certain statement types get handled directly by the handler instead of being passed to the engine
 		var statementErr error
 		// In-place handlers such as PostgreSQL compatibility SELECT rewrites may
@@ -1078,10 +1071,7 @@ func (h *ConnectionHandler) handleParse(message *pgproto3.Parse) (err error) {
 	}()
 	// Keep the lexical sensitive-SQL gate ahead of parser/prepared-statement
 	// handling. A failed block still reports 25P02 for such a payload.
-	if h.readyForQueryStatus() == ReadyForQueryTransactionIndicator_FailedTransactionBlock && catalog.IsSensitiveSQL(message.Query) {
-		return postgresFailedTransactionError()
-	}
-	if err := catalog.RejectSensitiveSQL(message.Query); err != nil {
+	if err := h.validateQuery(message.Query); err != nil {
 		return err
 	}
 
@@ -1106,9 +1096,7 @@ func (h *ConnectionHandler) handleParse(message *pgproto3.Parse) (err error) {
 	if err := h.rejectStatementIfTransactionFailed(statement); err != nil {
 		return err
 	}
-	if err := h.rejectReadOnly(statement); err != nil {
-		return err
-	}
+
 	if statement.AST == nil && strings.TrimSpace(statement.String) == "" {
 		// special case: empty query
 		h.preparedStatements[message.Name] = PreparedStatementData{
@@ -1136,7 +1124,16 @@ func (h *ConnectionHandler) handleParse(message *pgproto3.Parse) (err error) {
 		return h.send(&pgproto3.ParseComplete{})
 	}
 
-	stmt, params, fields, err := h.duckHandler.ComPrepareParsed(frontendContext(context.Background()), h.mysqlConn, statement.String, statement.AST)
+	ctx := frontendContext(context.Background())
+	if h.duckHandler.queryTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, h.duckHandler.queryTimeout)
+		defer cancel()
+	}
+	stmt, params, fields, err := h.duckHandler.ComPrepareParsed(ctx, h.mysqlConn, statement.String, statement.AST)
+	if ctx.Err() == context.DeadlineExceeded {
+		return ctx.Err()
+	}
 	if err != nil {
 		return err
 	}
@@ -2033,22 +2030,20 @@ func (h *ConnectionHandler) run(statement ConvertedStatement) error {
 	return h.send(commandComplete)
 }
 
-func (h *ConnectionHandler) rejectReadOnly(statement ConvertedStatement) error {
-	if !h.readOnly {
-		return nil
+// Validate the complete wire message before convertQuery can replace a
+// DuckDB-specific statement with a placeholder SELECT or start a transaction.
+func (h *ConnectionHandler) validateQuery(query string) error {
+	var err error
+	if h.readOnly {
+		err = catalog.ValidateReadOnlySQL(query, catalog.DialectPostgres)
 	}
-	if statement.SubscriptionConfig != nil || statement.BackupConfig != nil || statement.RestoreConfig != nil {
-		return sql.ErrReadOnly.New()
+	if err == nil {
+		err = catalog.RejectSensitiveSQL(query)
 	}
-	if statement.AST != nil {
-		if tree.CanWriteData(statement.AST) || tree.CanModifySchema(statement.AST) {
-			return sql.ErrReadOnly.New()
-		}
+	if err != nil && h.readyForQueryStatus() == ReadyForQueryTransactionIndicator_FailedTransactionBlock {
+		return postgresFailedTransactionError()
 	}
-	if backend.IsWriteQueryText(statement.String) {
-		return sql.ErrReadOnly.New()
-	}
-	return nil
+	return err
 }
 
 // spoolRowsCallback returns a callback function that will send RowDescription message,
@@ -2426,7 +2421,10 @@ func (h *ConnectionHandler) sendError(err error) {
 	code := "XX000" // internal_error for now
 	message := err.Error()
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if errors.Is(err, context.DeadlineExceeded) {
+		code = "57014"
+		message = "canceling statement due to statement timeout"
+	} else if errors.As(err, &pgErr) {
 		severity = pgErr.Severity
 		if severity == "" {
 			severity = string(ErrorResponseSeverity_Error)

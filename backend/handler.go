@@ -19,13 +19,13 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/apecloud/myduckserver/mycontext"
 	sqle "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/server"
 	"github.com/dolthub/go-mysql-server/sql"
-	"github.com/dolthub/go-mysql-server/sql/plan"
 	"github.com/dolthub/vitess/go/mysql"
 	"github.com/dolthub/vitess/go/sqltypes"
 	querypb "github.com/dolthub/vitess/go/vt/proto/query"
@@ -35,10 +35,11 @@ import (
 
 type MyHandler struct {
 	*server.Handler
-	provider   *catalog.DatabaseProvider
-	engine     *sqle.Engine
-	newContext func(context.Context, *mysql.Conn, string) (*sql.Context, error)
-	readOnly   bool
+	provider     *catalog.DatabaseProvider
+	engine       *sqle.Engine
+	newContext   func(context.Context, *mysql.Conn, string) (*sql.Context, error)
+	readOnly     bool
+	queryTimeout time.Duration
 }
 
 func (h *MyHandler) ConnectionClosed(c *mysql.Conn) {
@@ -92,8 +93,11 @@ func wrapResultCallback(callback mysql.ResultSpoolFn, modifiers ...ResultModifie
 	}
 }
 
-func auditResultCallback(audit *QueryAudit, callback mysql.ResultSpoolFn, modifiers ...ResultModifier) mysql.ResultSpoolFn {
+func auditResultCallback(ctx context.Context, audit *QueryAudit, callback mysql.ResultSpoolFn, modifiers ...ResultModifier) mysql.ResultSpoolFn {
 	return wrapResultCallback(func(res *sqltypes.Result, more bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := callback(res, more); err != nil {
 			return err
 		}
@@ -108,8 +112,8 @@ func (h *MyHandler) ComMultiQuery(
 	query string,
 	callback mysql.ResultSpoolFn,
 ) (rest string, returnErr error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
-		return query, err
+	if err := h.rejectSensitiveSQL(query); err != nil {
+		return "", err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
 	audit := NewQueryAudit(c, "mysql", catalog.RedactSensitiveSQL(query))
@@ -117,9 +121,18 @@ func (h *MyHandler) ComMultiQuery(
 		audit.Complete(returnErr)
 	}()
 
-	if returnErr = h.rejectReadOnly(ctx, c, query); returnErr != nil {
-		return query, returnErr
+	if returnErr = h.rejectReadOnly(query); returnErr != nil {
+		return "", returnErr
 	}
+	ctx, finish := h.queryContext(ctx, &returnErr)
+	defer func() {
+		finish()
+		// Vitess continues executing a non-empty remainder even after it
+		// writes an error packet for the timed-out statement.
+		if ctx.Err() == context.DeadlineExceeded {
+			rest = ""
+		}
+	}()
 	finishDDL, err := h.beginMySQLDDL(ctx, c, query, nil, true)
 	if err != nil {
 		return query, err
@@ -134,7 +147,7 @@ func (h *MyHandler) ComMultiQuery(
 	query, modifiers = applyRequestModifiers(query, defaultRequestModifiers)
 
 	called := false
-	cb := auditResultCallback(audit, func(res *sqltypes.Result, more bool) error {
+	cb := auditResultCallback(ctx, audit, func(res *sqltypes.Result, more bool) error {
 		called = true
 		return callback(res, more)
 	}, modifiers...)
@@ -154,7 +167,7 @@ func (h *MyHandler) ComQuery(
 	query string,
 	callback mysql.ResultSpoolFn,
 ) (returnErr error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
@@ -163,9 +176,11 @@ func (h *MyHandler) ComQuery(
 		audit.Complete(returnErr)
 	}()
 
-	if returnErr = h.rejectReadOnly(ctx, c, query); returnErr != nil {
+	if returnErr = h.rejectReadOnly(query); returnErr != nil {
 		return returnErr
 	}
+	ctx, finish := h.queryContext(ctx, &returnErr)
+	defer finish()
 	finishDDL, err := h.beginMySQLDDL(ctx, c, query, nil, false)
 	if err != nil {
 		return err
@@ -180,7 +195,7 @@ func (h *MyHandler) ComQuery(
 	query, modifiers = applyRequestModifiers(query, defaultRequestModifiers)
 
 	called := false
-	cb := auditResultCallback(audit, func(res *sqltypes.Result, more bool) error {
+	cb := auditResultCallback(ctx, audit, func(res *sqltypes.Result, more bool) error {
 		called = true
 		return callback(res, more)
 	}, modifiers...)
@@ -197,17 +212,19 @@ func (h *MyHandler) ComStmtExecute(ctx context.Context, c *mysql.Conn, prepare *
 	if prepare != nil {
 		query = prepare.PrepareStmt
 	}
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
-	if returnErr = h.rejectReadOnly(ctx, c, query); returnErr != nil {
+	if returnErr = h.rejectReadOnly(query); returnErr != nil {
 		return returnErr
 	}
 	audit := NewQueryAudit(c, "mysql", catalog.RedactSensitiveSQL(query))
 	defer func() {
 		audit.Complete(returnErr)
 	}()
+	ctx, finish := h.queryContext(ctx, &returnErr)
+	defer finish()
 	finishDDL, err := h.beginMySQLDDL(ctx, c, query, nil, false)
 	if err != nil {
 		return err
@@ -219,6 +236,9 @@ func (h *MyHandler) ComStmtExecute(ctx context.Context, c *mysql.Conn, prepare *
 	}
 
 	returnErr = h.Handler.ComStmtExecute(ctx, c, prepare, func(res *sqltypes.Result) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := callback(res); err != nil {
 			return err
 		}
@@ -229,40 +249,40 @@ func (h *MyHandler) ComStmtExecute(ctx context.Context, c *mysql.Conn, prepare *
 }
 
 func (h *MyHandler) ComPrepare(ctx context.Context, c *mysql.Conn, query string, prepare *mysql.PrepareData) ([]*querypb.Field, error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return nil, err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
-	if err := h.rejectReadOnly(ctx, c, query); err != nil {
+	if err := h.rejectReadOnly(query); err != nil {
 		return nil, err
 	}
 	return h.Handler.ComPrepare(ctx, c, query, prepare)
 }
 
 func (h *MyHandler) ComPrepareParsed(ctx context.Context, c *mysql.Conn, query string, parsed sqlparser.Statement, prepare *mysql.PrepareData) (mysql.ParsedQuery, []*querypb.Field, error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return nil, nil, err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
-	if err := h.rejectReadOnly(ctx, c, query); err != nil {
+	if err := h.rejectReadOnly(query); err != nil {
 		return nil, nil, err
 	}
 	return h.Handler.ComPrepareParsed(ctx, c, query, parsed, prepare)
 }
 
 func (h *MyHandler) ComBind(ctx context.Context, c *mysql.Conn, query string, parsedQuery mysql.ParsedQuery, prepare *mysql.PrepareData) (mysql.BoundQuery, []*querypb.Field, error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return nil, nil, err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
-	if err := h.rejectReadOnly(ctx, c, query); err != nil {
+	if err := h.rejectReadOnly(query); err != nil {
 		return nil, nil, err
 	}
 	return h.Handler.ComBind(ctx, c, query, parsedQuery, prepare)
 }
 
 func (h *MyHandler) ComExecuteBound(ctx context.Context, c *mysql.Conn, query string, boundQuery mysql.BoundQuery, callback mysql.ResultSpoolFn) (returnErr error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
@@ -270,9 +290,11 @@ func (h *MyHandler) ComExecuteBound(ctx context.Context, c *mysql.Conn, query st
 	defer func() {
 		audit.Complete(returnErr)
 	}()
-	if returnErr = h.rejectReadOnly(ctx, c, query); returnErr != nil {
+	if returnErr = h.rejectReadOnly(query); returnErr != nil {
 		return returnErr
 	}
+	ctx, finish := h.queryContext(ctx, &returnErr)
+	defer finish()
 	finishDDL, err := h.beginMySQLDDL(ctx, c, query, nil, false)
 	if err != nil {
 		return err
@@ -282,12 +304,12 @@ func (h *MyHandler) ComExecuteBound(ctx context.Context, c *mysql.Conn, query st
 			returnErr = finishDDL(returnErr)
 		}()
 	}
-	returnErr = h.Handler.ComExecuteBound(ctx, c, query, boundQuery, auditResultCallback(audit, callback))
+	returnErr = h.Handler.ComExecuteBound(ctx, c, query, boundQuery, auditResultCallback(ctx, audit, callback))
 	return returnErr
 }
 
 func (h *MyHandler) ComParsedQuery(ctx context.Context, c *mysql.Conn, query string, parsed sqlparser.Statement, callback mysql.ResultSpoolFn) (returnErr error) {
-	if err := catalog.RejectSensitiveSQL(query); err != nil {
+	if err := h.rejectSensitiveSQL(query); err != nil {
 		return err
 	}
 	ctx = mycontext.WithFrontendQuery(ctx)
@@ -295,9 +317,11 @@ func (h *MyHandler) ComParsedQuery(ctx context.Context, c *mysql.Conn, query str
 	defer func() {
 		audit.Complete(returnErr)
 	}()
-	if returnErr = h.rejectReadOnly(ctx, c, query); returnErr != nil {
+	if returnErr = h.rejectReadOnly(query); returnErr != nil {
 		return returnErr
 	}
+	ctx, finish := h.queryContext(ctx, &returnErr)
+	defer finish()
 	finishDDL, err := h.beginMySQLDDL(ctx, c, query, parsed, false)
 	if err != nil {
 		return err
@@ -307,7 +331,7 @@ func (h *MyHandler) ComParsedQuery(ctx context.Context, c *mysql.Conn, query str
 			returnErr = finishDDL(returnErr)
 		}()
 	}
-	returnErr = h.Handler.ComParsedQuery(ctx, c, query, parsed, auditResultCallback(audit, callback))
+	returnErr = h.Handler.ComParsedQuery(ctx, c, query, parsed, auditResultCallback(ctx, audit, callback))
 	return returnErr
 }
 
@@ -379,29 +403,38 @@ func (h *MyHandler) beginMySQLDDL(
 	}, nil
 }
 
-func (h *MyHandler) rejectReadOnly(ctx context.Context, c *mysql.Conn, query string) error {
-	if !h.readOnly {
-		return nil
-	}
-
-	var sqlCtx *sql.Context
-	var err error
-	if h.newContext != nil {
-		sqlCtx, err = h.newContext(ctx, c, query)
-	}
-	if err == nil && h.engine != nil {
-		node, analyzeErr := h.engine.AnalyzeQuery(sqlCtx, query)
-		if analyzeErr == nil {
-			if !plan.IsReadOnly(node) {
-				return sql.ErrReadOnly.New()
-			}
-		}
-	}
-
-	if IsWriteQueryText(query) {
+// Keep sensitive text out of the audit path, including SQL-level PREPARE
+// and EXECUTE, which are also rejected by the read-only gate.
+func (h *MyHandler) rejectSensitiveSQL(query string) error {
+	err := catalog.RejectSensitiveSQL(query)
+	if err != nil && h.readOnly {
 		return sql.ErrReadOnly.New()
 	}
+	return err
+}
+
+func (h *MyHandler) rejectReadOnly(query string) error {
+	if h.readOnly {
+		return catalog.ValidateReadOnlySQL(query, catalog.DialectMySQL)
+	}
 	return nil
+}
+
+// GMS can cast a driver interruption to a generic SQL error. Check the
+// original deadline after it finishes spooling and closes the iterator.
+// Vitess sends 3024 before the first result batch and closes an already
+// started result stream on error.
+func (h *MyHandler) queryContext(ctx context.Context, result *error) (context.Context, func()) {
+	if h.queryTimeout <= 0 {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithTimeout(ctx, h.queryTimeout)
+	return ctx, func() {
+		if ctx.Err() == context.DeadlineExceeded {
+			*result = mysql.NewSQLError(mysql.ERQueryTimeout, mysql.SSUnknownSQLState, "Query execution was interrupted, maximum statement execution time exceeded")
+		}
+		cancel()
+	}
 }
 
 func isReplicaLoadingSnapshot() bool {
@@ -424,6 +457,7 @@ func WrapHandler(
 	engine *sqle.Engine,
 	newContext func(context.Context, *mysql.Conn, string) (*sql.Context, error),
 	readOnly bool,
+	queryTimeout time.Duration,
 ) server.HandlerWrapper {
 	return func(h mysql.Handler) (mysql.Handler, error) {
 		handler, ok := h.(*server.Handler)
@@ -432,11 +466,12 @@ func WrapHandler(
 		}
 
 		return &MyHandler{
-			Handler:    handler,
-			provider:   provider,
-			engine:     engine,
-			newContext: newContext,
-			readOnly:   readOnly,
+			Handler:      handler,
+			provider:     provider,
+			engine:       engine,
+			newContext:   newContext,
+			readOnly:     readOnly,
+			queryTimeout: queryTimeout,
 		}, nil
 	}
 }

@@ -5,10 +5,12 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/apecloud/myduckserver/catalog"
 	"github.com/apecloud/myduckserver/storage"
 	"github.com/apecloud/myduckserver/testutil"
+	"github.com/dolthub/go-mysql-server/sql"
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -184,4 +186,23 @@ func TestPostgresDuckDBOnlyCreateOrReplaceTable(t *testing.T) {
 	require.NoError(t, err)
 	_, err = conn.Exec(ctx, "CREATE OR REPLACE TABLE t (a int, b text, c float)")
 	require.NoError(t, err)
+}
+
+func TestReadOnlySlowResultDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	rows := make([]sql.Row, 9000)
+	for i := range rows {
+		rows[i] = sql.Row{int64(i)}
+	}
+	schema := sql.Schema{&sql.Column{Name: "i", Type: types.Int64}}
+	sent := 0
+	_, _, err := (&DuckHandler{}).resultForDefaultIter(sql.NewContext(ctx), schema, sql.RowsToRowIter(rows...), func(r *Result) error {
+		sent += len(r.Rows)
+		<-ctx.Done()
+		return nil
+	}, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Positive(t, sent)
+	require.Less(t, sent, len(rows))
 }

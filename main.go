@@ -27,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
@@ -73,6 +74,7 @@ var (
 
 	defaultTimeZone = ""
 	queryRowLimit   uint64
+	queryTimeout    time.Duration
 
 	// for Restore
 	restoreFile            = ""
@@ -163,7 +165,7 @@ func init() {
 	flag.StringVar(&dataDirectory, "datadir", dataDirectory, "The directory to store the database.")
 	flag.StringVar(&defaultDb, "default-db", defaultDb, "The default database name to use.")
 	flag.IntVar(&logLevel, "loglevel", logLevel, "The log level to use.")
-	flag.BoolVar(&readOnly, "read-only", readOnly, "Start ordinary MySQL/Postgres client sessions in read-only mode.")
+	flag.BoolVar(&readOnly, "read-only", readOnly, "Restrict MySQL, PostgreSQL and FlightSQL clients to read-only queries.")
 
 	flag.StringVar(&superuserPassword, "superuser-password", superuserPassword, "The password for the superuser account.")
 
@@ -174,7 +176,8 @@ func init() {
 
 	flag.IntVar(&postgresPort, "pg-port", postgresPort, "The port to bind to for PostgreSQL wire protocol.")
 	flag.StringVar(&defaultTimeZone, "default-time-zone", defaultTimeZone, "The default time zone to use.")
-	flag.Uint64Var(&queryRowLimit, "query-row-limit", queryRowLimit, "Maximum rows returned by a query in ordinary MySQL and PostgreSQL sessions; 0 means unlimited.")
+	flag.Uint64Var(&queryRowLimit, "query-row-limit", queryRowLimit, "Maximum rows returned by a query (read-only default 10000, 0 means unlimited).")
+	flag.DurationVar(&queryTimeout, "query-timeout", 0, "Time limit per query (read-only default 30s, 0 means unlimited).")
 
 	flag.StringVar(&restoreFile, "restore-file", restoreFile, "The file to restore from.")
 	flag.StringVar(&restoreEndpoint, "restore-endpoint", restoreEndpoint, "The endpoint of object storage service to restore from.")
@@ -192,8 +195,30 @@ func ensureSQLTranslate() {
 	}
 }
 
+// Visit distinguishes an explicit zero (unlimited) from an omitted option.
+func applyQueryDefaults(fs *flag.FlagSet, readOnly bool, limit *uint64, timeout *time.Duration) {
+	if !readOnly {
+		return
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "query-row-limit":
+			limit = nil
+		case "query-timeout":
+			timeout = nil
+		}
+	})
+	if limit != nil {
+		*limit = 10000
+	}
+	if timeout != nil {
+		*timeout = 30 * time.Second
+	}
+}
+
 func main() {
-	flag.Parse() // Parse all flags
+	flag.Parse()
+	applyQueryDefaults(flag.CommandLine, readOnly, &queryRowLimit, &queryTimeout)
 	if versionMode {
 		fmt.Println(versionInfo())
 		return
@@ -231,7 +256,7 @@ func main() {
 		// values in its error text.
 		logrus.Fatalln("Failed to load DuckLake service configuration:", err)
 	}
-	provider, err := catalog.NewDBProvider(defaultTimeZone, dataDirectory, defaultDb, catalog.WithDuckLakeConfig(duckLakeConfig))
+	provider, err := catalog.NewDBProvider(defaultTimeZone, dataDirectory, defaultDb, catalog.WithDuckLakeConfig(duckLakeConfig), catalog.WithReadOnly(readOnly))
 	if err != nil {
 		logrus.Fatalln("Failed to open the database:", err)
 	}
@@ -298,7 +323,7 @@ func main() {
 		nil,
 		backend.WrapHandler(provider, engine, func(ctx context.Context, conn *mysql.Conn, query string) (*sql.Context, error) {
 			return myServer.SessionManager().NewContextWithQuery(ctx, conn, query)
-		}, readOnly),
+		}, readOnly, queryTimeout),
 	)
 	if err != nil {
 		logrus.WithError(err).Fatalln("Failed to create MySQL-protocol server")
@@ -320,6 +345,7 @@ func main() {
 			pgserver.WithSessionManager(myServer.SessionManager()),
 			pgserver.WithConnID(&postgresConnID),
 			pgserver.WithReadOnly(readOnly),
+			pgserver.WithQueryTimeout(queryTimeout),
 		)
 		if err != nil {
 			logrus.WithError(err).Fatalln("Failed to create Postgres-protocol server")
@@ -338,7 +364,9 @@ func main() {
 
 	var flightServer flight.Server
 	if flightsqlPort > 0 {
-		srv, err := flightsqlserver.NewSQLiteFlightSQLServerWithProvider(provider)
+		srv, err := flightsqlserver.NewSQLiteFlightSQLServerWithProvider(provider, flightsqlserver.ServerOptions{
+			ReadOnly: readOnly, QueryTimeout: queryTimeout, QueryRowLimit: queryRowLimit,
+		})
 		if err != nil {
 			log.Fatal(err)
 		}

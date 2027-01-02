@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"sync/atomic"
+	"time"
 
 	gms "github.com/dolthub/go-mysql-server"
 	"github.com/dolthub/go-mysql-server/server"
@@ -33,10 +34,11 @@ type Listener struct {
 	listener net.Listener
 	cfg      mysql.ListenerConfig
 
-	engine   *gms.Engine
-	sm       *server.SessionManager
-	connID   *atomic.Uint32
-	readOnly bool
+	engine       *gms.Engine
+	sm           *server.SessionManager
+	connID       *atomic.Uint32
+	readOnly     bool
+	queryTimeout time.Duration
 }
 
 type ListenerOpt func(*Listener)
@@ -69,6 +71,10 @@ func WithReadOnly(readOnly bool) ListenerOpt {
 	return func(l *Listener) {
 		l.readOnly = readOnly
 	}
+}
+
+func WithQueryTimeout(timeout time.Duration) ListenerOpt {
+	return func(l *Listener) { l.queryTimeout = timeout }
 }
 
 // NewListener creates a new Listener.
@@ -108,6 +114,7 @@ func (l *Listener) Accept(server *Server) {
 		}
 
 		connectionHandler := NewConnectionHandler(conn, l.cfg.Handler, l.engine, l.sm, l.connID.Add(1), server, l.readOnly)
+		connectionHandler.duckHandler.queryTimeout = l.queryTimeout
 		go connectionHandler.HandleConnection()
 	}
 }
